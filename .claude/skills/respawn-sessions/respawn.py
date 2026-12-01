@@ -767,54 +767,77 @@ class BoardEnvError(Exception):
 _BOARD_ENV_CACHE: Dict[str, List[str]] = {}
 
 
-def remote_board_env(path: str) -> List[str]:
+BOARD_FIELDS = ("board_base_url", "board_access_secret_service",
+                "board_access_client_id_item", "board_token_service")
+# The plugin refuses a Keychain service name outside this set.
+_KEYCHAIN_SERVICE_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def remote_board_env(path: str, session_name: Optional[str] = None) -> List[str]:
     """tmux `-e` args that point a peer at a board served from another host.
 
-    The plugin reads three launch-env values to reach a board on another
-    host. A
-    session launched without them keeps talking to the local server and loses
-    its board the moment the board moves. Registry fields, all optional, all
-    or none:
+    A session launched without these keeps talking to the local server and
+    loses its board the moment the board moves. Registry fields, all four or
+    none:
 
       board_base_url: https://...            -> CW_BASE_URL + FEEDBACK_BASE_URL
       board_access_secret_service: <item>    -> CW_ACCESS_SECRET_SERVICE
       board_access_client_id_item: <item>    -> CW_ACCESS_CLIENT_ID, read from
                                                 that Keychain item at spawn
+      board_token_service: <item>            -> CW_BOARD_TOKEN_SERVICE, the
+                                                Keychain item holding the
+                                                agent's board token
 
-    A partial set, or a Keychain item that cannot be read, raises
-    BoardEnvError: spawning with half the values would bring the peer up
-    looking healthy and unable to write to its board.
+    The board token belongs to one agent, the entry's `session_name`. A
+    session under the same path with another name (a worktree builder) is
+    refused rather than handed someone else's token.
 
-    The result is cached per path. main() computes it before the kill phase
-    and the spawn reuses it, so a Keychain read that fails the second time
-    cannot leave a killed peer unspawned."""
-    key = os.path.realpath(path)
+    A peer with no board fields gets CW_BOARD_TOKEN_SERVICE set empty, so it
+    cannot inherit another agent's token from the tmux server's environment.
+
+    A partial set, a bad item name, or a Keychain item that cannot be read
+    raises BoardEnvError: spawning with part of the values would bring the
+    peer up looking healthy with no board tools.
+
+    The result is cached per path and name. main() computes it before the kill
+    phase and the spawn reuses it, so a Keychain read that fails the second
+    time cannot leave a killed peer unspawned."""
+    key = f"{os.path.realpath(path)}\0{session_name or ''}"
     if key in _BOARD_ENV_CACHE:
         return _BOARD_ENV_CACHE[key]
     fields = registry_fields_for(path)
-    keys = ("board_base_url", "board_access_secret_service",
-            "board_access_client_id_item")
-    present = [k for k in keys if fields.get(k)]
+    present = [k for k in BOARD_FIELDS if fields.get(k)]
     if not present:
-        _BOARD_ENV_CACHE[key] = []
-        return []
-    if len(present) != len(keys):
-        missing = ", ".join(k for k in keys if k not in present)
+        env = ["-e", "CW_BOARD_TOKEN_SERVICE="]
+        _BOARD_ENV_CACHE[key] = env
+        return env
+    if len(present) != len(BOARD_FIELDS):
+        missing = ", ".join(k for k in BOARD_FIELDS if k not in present)
         raise BoardEnvError(f"registry entry for {path} is missing {missing}")
+    owner = fields.get("session_name")
+    if session_name and owner and session_name != owner:
+        raise BoardEnvError(
+            f"{session_name} is not {owner}, the agent whose board token "
+            f"{fields['board_token_service']} names")
+    for k in ("board_access_secret_service", "board_access_client_id_item",
+              "board_token_service"):
+        if not _KEYCHAIN_SERVICE_RE.match(fields[k]):
+            raise BoardEnvError(f"{k} {fields[k]!r} is not a valid Keychain service name")
     client_id = keychain_value(fields["board_access_client_id_item"])
     if not client_id:
         raise BoardEnvError(
             f"could not read Keychain item {fields['board_access_client_id_item']}")
-    if not keychain_item_exists(fields["board_access_secret_service"]):
-        raise BoardEnvError(
-            f"no Keychain item {fields['board_access_secret_service']}")
+    for k in ("board_access_secret_service", "board_token_service"):
+        if not keychain_item_exists(fields[k]):
+            raise BoardEnvError(f"no Keychain item {fields[k]}")
     url = fields["board_base_url"]
     # Both spellings: the plugin reads CW_BASE_URL first, so an inherited
     # CW_BASE_URL would otherwise point the peer back at the old server.
     env = ["-e", f"CW_BASE_URL={url}",
            "-e", f"FEEDBACK_BASE_URL={url}",
            "-e", f"CW_ACCESS_SECRET_SERVICE={fields['board_access_secret_service']}",
-           "-e", f"CW_ACCESS_CLIENT_ID={client_id}"]
+           "-e", f"CW_ACCESS_CLIENT_ID={client_id}",
+           "-e", f"CW_BOARD_TOKEN_SERVICE={fields['board_token_service']}"]
     _BOARD_ENV_CACHE[key] = env
     return env
 
@@ -1195,7 +1218,7 @@ def spawn_session_tmux(session_name: str, path: str) -> bool:
                          "-e", f"FEEDBACK_WORKSPACE_ID={wid}"]
     workspace_env += account_env()
     try:
-        workspace_env += remote_board_env(path)
+        workspace_env += remote_board_env(path, session_name)
     except BoardEnvError as e:
         print(f"  [error] not spawning {tmux_name}: {e}", file=sys.stderr)
         return False
@@ -1832,7 +1855,7 @@ def main() -> int:
     board_errors = []
     for name, path in to_spawn:
         try:
-            if remote_board_env(path):
+            if any(a.startswith("CW_BASE_URL=") for a in remote_board_env(path, name)):
                 print(f"  {name}: board served from another host (registry board_* fields)")
         except BoardEnvError as e:
             board_errors.append(f"{name}: {e}")

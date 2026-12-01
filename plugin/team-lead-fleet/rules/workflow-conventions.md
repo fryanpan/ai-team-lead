@@ -15,6 +15,9 @@ appliesTo: main
 ### A request is the go-ahead; a conflict is raised in the reply, not later (2026-10-08)
 
 - **Start what he asked for in the same turn.** A request is not an opening for a menu of whether to do it.
+- **If a request has one likely reading, act on that reading and say which one you took (2026-12-01).** Ask
+  first only when two readings lead to different hard-to-reverse actions. Bryan, after a cleanup request was
+  answered with two questions and he had to ask again: *"Why do I keep asking and not getting results"*.
 - **If the deadline, the run length or the cost is a problem, say so in your reply to the request**, while he
   is still there, and start anyway unless the problem means it must not start. The spend-approval rule below still
   applies.

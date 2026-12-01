@@ -142,6 +142,21 @@ spawn, which is the thing this script exists to prevent.
 It goes through the full spawn path, so the identity env, the scoped Discord state
 dir, dialog dismissal and the orphan-MCP sweep all still apply.
 
+## A peer whose board lives on another host
+
+When a peer's board moves off this machine, the peer needs three more launch values or it loses the board. Put them on the peer's registry entry and every spawn passes them:
+
+```yaml
+    board_base_url: https://<board host>
+    board_access_secret_service: <Keychain item holding the access secret>
+    board_access_client_id_item: <Keychain item holding the access client id>
+```
+
+- **All three or none.** A partial set, or a Keychain item the script cannot read, stops the run before anything is killed.
+- **The client id is read from the Keychain at spawn time**, never written in the registry.
+- **Add the fields after the board has moved**, then respawn the peer: `--mode running --only <name> --execute` if it is up, `--mode missing --only <name> --execute` if it is not. Before the move, the new address has no board to serve.
+- **`self-respawn.sh` does not pass these yet.** Before the team-lead's own board moves, add the same three values to it, per the two-spawn-paths section above.
+
 ## Spawning on a second account: `--account-dir`
 
 ```bash

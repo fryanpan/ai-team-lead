@@ -99,6 +99,12 @@ projects:
   team-frontend:
     path: ~/dev/team-frontend
     repo: SomeOrg/team-frontend
+    # Optional, all three or none: the peer's board is served from another
+    # host. respawn.py passes them at launch and reads the client id from the
+    # named Keychain item. Add them only after the board has moved.
+    # board_base_url: https://board.example.com
+    # board_access_secret_service: example-access-secret
+    # board_access_client_id_item: example-access-client-id
     notion:
       board: https://www.notion.so/your-board-id
       meeting_notes: https://www.notion.so/your-meeting-notes-id

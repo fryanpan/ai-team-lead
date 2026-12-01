@@ -721,6 +721,104 @@ def registry_workspace_id_for(path: str) -> Optional[str]:
     return None
 
 
+def registry_fields_for(path: str) -> Dict[str, str]:
+    """The registry fields of the project owning `path`, longest path first,
+    so a worktree session resolves to its parent project. Empty when no
+    project owns the path."""
+    best: Tuple[int, Dict[str, str]] = (-1, {})
+    real = os.path.realpath(path)
+    for fields in parse_registry(REGISTRY_PATH).values():
+        raw = fields.get("path", "")
+        if not raw:
+            continue
+        p = os.path.realpath(os.path.expanduser(raw))
+        if (real == p or real.startswith(p + os.sep)) and len(p) > best[0]:
+            best = (len(p), fields)
+    return best[1]
+
+
+def _security(args: List[str]) -> Optional[subprocess.CompletedProcess]:
+    try:
+        return subprocess.run(["security", *args], capture_output=True,
+                              text=True, timeout=10.0)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def keychain_value(service: str) -> Optional[str]:
+    """The password of the generic Keychain item `service`, or None when it is
+    missing, locked, denied, or `security` hangs or cannot run."""
+    r = _security(["find-generic-password", "-s", service, "-w"])
+    value = r.stdout.strip() if r else ""
+    return value if r and r.returncode == 0 and value else None
+
+
+def keychain_item_exists(service: str) -> bool:
+    """True when the generic Keychain item exists. Reads attributes only, so
+    it never touches the secret and never raises an access prompt."""
+    r = _security(["find-generic-password", "-s", service])
+    return bool(r and r.returncode == 0)
+
+
+class BoardEnvError(Exception):
+    pass
+
+
+_BOARD_ENV_CACHE: Dict[str, List[str]] = {}
+
+
+def remote_board_env(path: str) -> List[str]:
+    """tmux `-e` args that point a peer at a board served from another host.
+
+    The plugin reads three launch-env values to reach a board on another
+    host. A
+    session launched without them keeps talking to the local server and loses
+    its board the moment the board moves. Registry fields, all optional, all
+    or none:
+
+      board_base_url: https://...            -> CW_BASE_URL + FEEDBACK_BASE_URL
+      board_access_secret_service: <item>    -> CW_ACCESS_SECRET_SERVICE
+      board_access_client_id_item: <item>    -> CW_ACCESS_CLIENT_ID, read from
+                                                that Keychain item at spawn
+
+    A partial set, or a Keychain item that cannot be read, raises
+    BoardEnvError: spawning with half the values would bring the peer up
+    looking healthy and unable to write to its board.
+
+    The result is cached per path. main() computes it before the kill phase
+    and the spawn reuses it, so a Keychain read that fails the second time
+    cannot leave a killed peer unspawned."""
+    key = os.path.realpath(path)
+    if key in _BOARD_ENV_CACHE:
+        return _BOARD_ENV_CACHE[key]
+    fields = registry_fields_for(path)
+    keys = ("board_base_url", "board_access_secret_service",
+            "board_access_client_id_item")
+    present = [k for k in keys if fields.get(k)]
+    if not present:
+        _BOARD_ENV_CACHE[key] = []
+        return []
+    if len(present) != len(keys):
+        missing = ", ".join(k for k in keys if k not in present)
+        raise BoardEnvError(f"registry entry for {path} is missing {missing}")
+    client_id = keychain_value(fields["board_access_client_id_item"])
+    if not client_id:
+        raise BoardEnvError(
+            f"could not read Keychain item {fields['board_access_client_id_item']}")
+    if not keychain_item_exists(fields["board_access_secret_service"]):
+        raise BoardEnvError(
+            f"no Keychain item {fields['board_access_secret_service']}")
+    url = fields["board_base_url"]
+    # Both spellings: the plugin reads CW_BASE_URL first, so an inherited
+    # CW_BASE_URL would otherwise point the peer back at the old server.
+    env = ["-e", f"CW_BASE_URL={url}",
+           "-e", f"FEEDBACK_BASE_URL={url}",
+           "-e", f"CW_ACCESS_SECRET_SERVICE={fields['board_access_secret_service']}",
+           "-e", f"CW_ACCESS_CLIENT_ID={client_id}"]
+    _BOARD_ENV_CACHE[key] = env
+    return env
+
+
 AGENT_NAME_VARS = ("CW_AGENT_NAME", "FEEDBACK_AGENT_NAME")
 
 
@@ -1096,6 +1194,11 @@ def spawn_session_tmux(session_name: str, path: str) -> bool:
         workspace_env = ["-e", f"CW_WORKSPACE_ID={wid}",
                          "-e", f"FEEDBACK_WORKSPACE_ID={wid}"]
     workspace_env += account_env()
+    try:
+        workspace_env += remote_board_env(path)
+    except BoardEnvError as e:
+        print(f"  [error] not spawning {tmux_name}: {e}", file=sys.stderr)
+        return False
 
     # `zsh -ic` sources ~/.zshrc and runs the inline command. The shell function
     # `claude` resolves to the full binary path + channel flags inside zsh.
@@ -1723,6 +1826,22 @@ def main() -> int:
 
     if not (to_kill or to_spawn):
         return 0
+
+    # Check every remote-board env before anything is killed: a peer killed
+    # and then refused a spawn is a peer gone, not a peer left alone.
+    board_errors = []
+    for name, path in to_spawn:
+        try:
+            if remote_board_env(path):
+                print(f"  {name}: board served from another host (registry board_* fields)")
+        except BoardEnvError as e:
+            board_errors.append(f"{name}: {e}")
+    if board_errors:
+        for err in board_errors:
+            print(f"  [error] {err}", file=sys.stderr)
+        print("Refusing to run: fix the registry board_* fields first. Nothing was killed.",
+              file=sys.stderr)
+        return 1
 
     if not execute:
         print(f"\nDRY RUN — pass --execute to do it for real.")

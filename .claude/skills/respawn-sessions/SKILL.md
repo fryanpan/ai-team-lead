@@ -144,18 +144,21 @@ dir, dialog dismissal and the orphan-MCP sweep all still apply.
 
 ## A peer whose board lives on another host
 
-When a peer's board moves off this machine, the peer needs three more launch values or it loses the board. Put them on the peer's registry entry and every spawn passes them:
+When a peer's board moves off this machine, the peer needs four more launch values or it loses the board. Put them on the peer's registry entry and every spawn passes them:
 
 ```yaml
     board_base_url: https://<board host>
     board_access_secret_service: <Keychain item holding the access secret>
     board_access_client_id_item: <Keychain item holding the access client id>
+    board_token_service: <Keychain item holding the agent's board token>
 ```
 
-- **All three or none.** A partial set, or a Keychain item the script cannot read, stops the run before anything is killed.
+- **All four or none.** A partial set, an item name the plugin would refuse, or a Keychain item the script cannot read stops the run before anything is killed.
 - **The client id is read from the Keychain at spawn time**, never written in the registry.
+- **The board token belongs to the entry's `session_name`.** A session under the same path with another name, such as a worktree builder, is refused rather than handed it.
+- **A peer with no board fields gets `CW_BOARD_TOKEN_SERVICE` set empty**, so it cannot inherit another agent's token from the tmux server.
 - **Add the fields after the board has moved**, then respawn the peer: `--mode running --only <name> --execute` if it is up, `--mode missing --only <name> --execute` if it is not. Before the move, the new address has no board to serve.
-- **`self-respawn.sh` does not pass these yet.** Before the team-lead's own board moves, add the same three values to it, per the two-spawn-paths section above.
+- **`self-respawn.sh` does not pass these yet.** Before the team-lead's own board moves, add the same four values to it, per the two-spawn-paths section above.
 
 ## Spawning on a second account: `--account-dir`
 

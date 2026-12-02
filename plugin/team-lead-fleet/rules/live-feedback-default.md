@@ -121,6 +121,17 @@ followup tickets for small things. Just do it"*.
 - **If a follow-up is only a test run, run the test** and put the result in the draft.
 - **File a ticket only for work that is a separate project.**
 
+## A tool he reviews keeps its view in the URL and has a share button (2026-12-02)
+
+Bryan, on a scratch map prototype: *"Please make sure that for this tool and all future tools, we make
+browser state shareable and addressable and there should be a share button"*.
+
+- **Every interactive tool he reviews keeps all of its view state in the URL**: filters, selection,
+  map position, open panels. Write it with `history.replaceState` and restore it on load. This covers
+  prototypes and scratch embeds, not only shipped tools.
+- **Put a share button at the top right that copies the current link.**
+- **Check both before the link goes to him.** A reload must bring back the same view.
+
 ## A dev server you put in front of him live-reloads
 
 Set by Bryan, 2026-09-22: *"Can you please have the dev server page live reload, so i don't need

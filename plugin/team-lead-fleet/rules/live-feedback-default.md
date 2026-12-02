@@ -50,6 +50,17 @@ Review item to this thread"*.
 - **Every link in a thread reply or a review item opens on the board.** A repo path does not. Bind
   the file first and link the doc's URL.
 
+**This covers mock, map and app comment threads too (2026-12-02).** Bryan, on a mock page where five
+asks sat in comment replies with no review item: *"I would not have seen this request for me unless I
+had looked into a comment in a map, which is hard to find."*
+
+- **A thread reply that ends in a question for him, or offers options, is a review item.** That holds on
+  a doc, a mock, a map or an app. Plain text such as "Want me to…?" is the failure.
+- **At each heartbeat or audit, list the threads whose last comment is your question**, and check each
+  one has an open review item. File any that is missing.
+- **When you file several at once, give the order of what they unblock** in each item's detail, and send
+  that order to the team-lead so it can rank them.
+
 ## An approval to ship is one button that lists what it does (2026-10-29)
 
 Bryan, on a PR draft that asked him to approve the push and the messages in prose: *"In the future,

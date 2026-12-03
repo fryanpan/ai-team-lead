@@ -130,6 +130,15 @@ Turn count is what the weekly meter weights most heavily. Beyond the harness's o
   - **Put the rate, its window, the runway and that reset in the message to the team.** If the gap goes away
     when you use those numbers, do not send the message.
   - **Re-check at the next token watch and lift the limit as soon as the gap is gone.**
+- **When the fleet must slow for tokens, cut from the bottom of the weekly priority list up (2026-12-03).**
+  The team-lead capped the top work goal's lead at one agent, then paused it overnight, because it was the
+  largest burner. Lower-priority sessions ran on unchanged. Bryan: *"Wtf was my top priority project running
+  on a one agent limit?"*
+  - **Limit the lowest-priority running work first**, then the next one up. A session's share of the burn
+    decides how much a limit saves, not which session gets limited.
+  - **Never limit a top-three goal without his word.** File it as his decision, with the numbers, and offer the
+    account switch or a lower-priority cut as the other options.
+  - **Ask for the account switch at the first sign of a gap**, not after limits are in place.
 
 ## The 5-hour session limit is a shared resource, and it is not hypothetical
 

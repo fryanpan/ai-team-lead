@@ -246,3 +246,12 @@ Bryan, on a board reply that ended "The planning doc is up: https://...", as rel
 - **In board thread replies, review items and docs, put each link on the noun as an inline markdown link**: `[planning doc](https://...)`. Never a bare URL after a colon, and never a relative path.
 - **The URL must open on his phone over cellular**: the board, GitHub or a Tailscale host. Never `localhost`, `127.0.0.1` or `*.local`.
 - **Plain-text surfaces keep the plain URL**: an email body, a commit message and a spoken answer, where markdown would show as literal brackets.
+
+## A citation in a doc is an inline footnote at the claim (2026-12-03)
+
+Bryan, on a research page whose sources sat in parentheses and a table: *"Please cite sources more clearly. And using standard approach in footnotes -- please update your rules to always use the standard approach"*.
+
+- **Every citation in a doc for Bryan is a Pandoc inline footnote, `^[...]`, placed right after the claim it backs.** The note names who published the source, links it inline, and gives the page, table or exhibit where known: `^[SFMTA, [Directive Order 7060](https://...), item 12.]`
+- **No reference list at the bottom, no parenthetical "(Author, 2023, p. 6)", and no bare tag in running text.** A project that tags provenance (`[primary — read YYYY-MM-DD]`, `[inference — mine]`, `[unretrieved — verify]`) puts the tag inside the same footnote, at its end.
+- **A figure you worked out gets a footnote saying how; a figure whose source you can't find gets a footnote saying so.** Never fill the gap with a plausible source.
+- Renderers that know Pandoc footnotes show each one as a number with the note at the foot of the page, so the markdown carries the source at the claim and the page stays quiet.

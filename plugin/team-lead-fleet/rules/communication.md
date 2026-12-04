@@ -40,13 +40,16 @@ there's more details to show in a written message also"*.
 - **If `answer_voice` returns `delivered: false`**, post the answer on the task or thread the
   request came from.
 
-**Answer within about a second, and do slow work in the background (2026-12-04).** Bryan, by voice to
-one lead: *"figure out with workspaces agent how you can reply more quickly (within 1s) and do any
-longer-running work that takes more than 1s in a background agent"*.
+**The lead answers within 1–2 seconds, and slow work goes to the background (2026-12-04).** Bryan, by
+voice to one lead: *"figure out with workspaces agent how you can reply more quickly (within 1s) and do
+any longer-running work that takes more than 1s in a background agent"*, then *"No, workspaces agent
+shouldn't handle the instant acknowledgment. Lead agent should do it, but have instructions to reply
+quickly (within 1-2s) whenever possible and use only the tools that can move that quickly."*
 
-- **Make `answer_voice` the first call of the turn**, before any lookup, read or command.
-- **Send any work that takes longer than about a second to a background agent or a background shell**,
-  then answer again when it reports.
+- **The lead agent answers a voice request itself, within 1–2 seconds whenever possible.** Make
+  `answer_voice` the first call of the turn.
+- **Before that answer, use only tools that return that quickly.** No long command, no board-wide read.
+- **Send anything slower to a background agent or a background shell**, then answer again when it reports.
 
 ## Bullets
 

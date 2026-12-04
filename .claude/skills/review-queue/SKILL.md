@@ -39,6 +39,19 @@ This section is temporary. Remove it when leads file review items and keep them 
   2026-11-16, after a deadline ask filed on an unrelated outreach task put that outreach at the
   top of the queue. Bryan: *"you got the priorities all wrong."*
 
+- **Before you rank a top-three goal's items, get its lead's context.** Send the lead the goal and
+  today's plan line, and ask for the ids of every open item that goal needs from Bryan, in order.
+  Include items you would otherwise park. Start from that order and keep your own judgement: push
+  back when an item does not serve today's goal, and say why. Never mark a top-goal item
+  `not-this-week` or `drop` without having asked. Set 2026-12-04,
+  after a cleanup run parked several of the top goal's items as
+  not-this-week and ranked a lower goal's item above them. Bryan: *"It seems like when you do it on your own
+  without enough context, perhaps you're doing it wrong"*, then *"Your hit rate is too low"*, then
+  *"you can still exercise judgement and push back, but I want to make sure you're not missing
+  essential context."*
+- **"Today's list" means today's goals, not the hit-list lines.** A hit-list line names his next
+  action. The goal it serves can need many more items than that line names.
+
 ## 3. Make each item readable on a phone
 
 - **The headline is the ask in his words** ("Watch the two demo videos"), not a

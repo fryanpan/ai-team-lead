@@ -28,6 +28,13 @@ Store it per-agent and it reaches one session; the user then gets the same failu
 
 **Propose the one-sentence version for `plugin/team-lead-fleet/rules/communication.md`** and keep the provenance locally.
 
+## Apply a correction to every element of its kind, then recheck his earlier asks (2026-12-04)
+
+Bryan, on a chart he had sent back four times: "Why do I have to ask for things four times to get them done? Is there a better way?" Each fix had followed his literal words. He asked for numbers on the injury line, so the injury line got them and the deaths line on the same chart did not.
+
+1. **Read his ask as a rule for the whole artifact.** "Label every year" covers every line, panel and chart of the same kind in that artifact. Apply it everywhere it fits. Where it should not apply, say so in your reply.
+2. **Recheck his earlier asks on that artifact before you report done.** List every ask he has made on it: its thread history, its code comments that quote him, and the project's decision log. Look at the rendered result and check each ask. Report any that fail and fix them in the same turn.
+
 ## Retros
 
 `/retro` is user-invocable. **Don't auto-prompt for it** — that adds friction. If you notice patterns worth capturing mid-session, edit `learnings.md` directly per above. The user runs `/retro` when he wants a structured pass.

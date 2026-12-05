@@ -19,6 +19,19 @@ A test is worth keeping when it fails if, and only if, the behaviour it names br
 - **Cover what users hit:** every user-visible error message, empty and loading states, and a reply that lands after the user has left.
 - **Pin a known bug on purpose.** A test that asserts today's wrong behaviour names the issue in a comment, so the fix flips it.
 
+## Every key workflow on an interactive page is clicked through in CI (2026-12-05)
+
+Bryan, on a broken map view, as relayed by one lead: *"Why are we having regressions like this? Do we
+have automated test coverage in place for key workflows"*. The page had unit tests of its data and logic
+only, so a fix for one mode broke two others and nothing in CI opened the page. The bullets below are our
+reading of that.
+
+- **Each key workflow of an interactive page has a headless browser test in CI** that does what the user
+  does, such as select, highlight and draw the result, and checks what appears.
+- **Cover each mode or type the workflow offers**, not only the one somebody reported.
+- **Add the test before a change to that UI merges.**
+- **Where a repo limits its browser tests**, follow the limit and name the uncovered workflow in the PR.
+
 ## Proving a test works
 
 - **Watch every new test go red.** Revert the fix or break the code, run the test, and read the assertion message. Then restore. Check that the mutant really ran: one that doesn't compile prints nothing, and one whose edit didn't apply prints green. Repeat this after every review round that changes the fix. One project found 6 of 40 tests still green with their fix reverted.

@@ -25,7 +25,7 @@ from collections import defaultdict
 from pathlib import Path
 
 CURRENT = {
-    "claude-fable-5-1",
+    "claude-fable-5-2",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
@@ -73,7 +73,13 @@ def scan(root: Path):
                 text = p.read_text(errors="replace")
             except OSError:
                 continue
+            history = False  # inside a label table that keeps old ids on purpose
             for i, line in enumerate(text.splitlines(), 1):
+                mark = line.strip()
+                if mark.startswith("# model-history: "):
+                    history = mark.startswith("# model-history: begin")
+                if history:
+                    continue
                 for mid in MODEL_RE.findall(line):
                     found[mid].append(f"{p.relative_to(root)}:{i}")
     return found

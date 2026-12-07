@@ -393,15 +393,25 @@ fi
 session_context+="${rules_content}"
 session_context+=$'\n\n</team-lead-fleet-rules>'
 
-# Escape for embedding in JSON via bash parameter substitution.
+# Escape for embedding in JSON via bash parameter substitution, a chunk at a
+# time. ${s//x/y} on the whole block gets far slower than linear as the string
+# grows: macOS /bin/bash 3.2 held a CPU core for minutes on it. Still builtins
+# only. Every pattern is one ASCII byte, so a chunk boundary cannot split a match,
+# and under LC_ALL=C a split multi-byte character is rejoined byte for byte.
+# Call it in $( ) only: the LC_ALL assignment must not outlive the call.
 escape_for_json() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//$'\n'/\\n}"
-  s="${s//$'\r'/\\r}"
-  s="${s//$'\t'/\\t}"
-  printf '%s' "$s"
+  LC_ALL=C
+  local s="$1" c i=0
+  while [ "$i" -lt "${#s}" ]; do
+    c="${s:i:2000}"
+    c="${c//\\/\\\\}"
+    c="${c//\"/\\\"}"
+    c="${c//$'\n'/\\n}"
+    c="${c//$'\r'/\\r}"
+    c="${c//$'\t'/\\t}"
+    printf '%s' "$c"
+    i=$((i + 2000))
+  done
 }
 
 context_escaped=$(escape_for_json "$session_context")

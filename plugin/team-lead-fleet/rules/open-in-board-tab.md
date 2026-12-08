@@ -15,3 +15,11 @@ Bryan, by voice: *"when you are opening docs in the future, can you please remem
   ```
 - **It prints REUSED-TAB or NEW-TAB.** Anything else means it did not open the link; say so.
 - **Every extra tab costs machine memory.** One Chrome renderer per tab, shared by every session on the Mac.
+
+## Open a page only when his current request asks for it (2026-12-08)
+
+Bryan, by voice, after an agent opened its finished page over the one he was reading: *"I'm working separately on the transit page, so please don't move me around."*
+
+- **Open a page in his tab, with this script or `point_at`, only when his current request asks for that page.**
+- **When a deliverable is ready, send the link and let him open it.** Moving his tab takes him off what he is reading.
+- **An earlier "open X" does not carry over to later work.** It covered that one page.

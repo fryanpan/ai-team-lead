@@ -24,8 +24,9 @@ Bryan, 2026-11-10, after a model built from scratch turned out to match a publis
 
    Then it asks which kind of source is obviously missing, and searches that too.
 3. **The agent opens the sources it cites.** It marks any source it did not open, and never invents a title, figure or URL.
-4. **Write three lists at the top of the plan**, or of the analysis notes if there is no plan: **adopt** (methods, tools or data used as they are), **compare against** (results ours must be checked against), **build** (the gap). Below them, every source found, with a link, and every search that found nothing.
-5. **Build only the gap**, and say in the deliverable which method or tool it follows.
+4. **Grade each candidate method before it goes on a list.** Grade the quality of its evidence from how it was produced (`grade-evidence` when it rests on a study's effect), and its fit to where it will be used. Name any method that looks solid but won't transfer, and why. Say how it produces its result. A second agent reopens the sources behind each adopt or compare-against candidate and marks each one confirmed, contradicted or could not reopen. A method that is contradicted, could not be reopened or fits poorly does not go on adopt: put it under compare against or drop it, with the reason. Batch the grading within the three-subagent cap. The Workflow script below does not grade, so grade its lists before anyone uses them.
+5. **Write three lists at the top of the plan**, or of the analysis notes if there is no plan: **adopt** (methods, tools or data used as they are), **compare against** (results ours must be checked against), **build** (the gap). Below them, every source found, with a link, and every search that found nothing. Each listed method carries its evidence grade, its fit, any reason it won't transfer, and its re-check mark.
+6. **Build only the gap**, and say in the deliverable which method or tool it follows.
 
 **If nothing usable turns up, name the sources searched.** An empty result with no sources named reads as a skipped search.
 

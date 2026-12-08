@@ -100,6 +100,13 @@ Write like an expert technical writer, in plain words you would say out loud.
 - Mermaid for diagrams, real tables for tabular data. No ASCII art in code blocks.
 - **A data report shows each series, ranking or split as a chart**, with every mark labelled with its value. Use a table only for lookup values, never as the only view of a trend or comparison. Brief a subagent that writes such a report to produce the chart. Set by Bryan 2026-10-22: *"By default if I ask you for a data report, use charts wherever appropriate to show the intended insight."*
 
+## A plan in a table holds everything in the table (2026-12-08)
+
+Bryan, on a plan whose ordering and reruns sat in a line after its table: *"include everythign in one format. It's super confusing and unusable if you put a random line of text afte rthe table and I'm only looking at the table."*
+
+- **When a plan, a task list or a run order is a table, every part of it is a row or a column.** That covers ordering, reruns, checks and out-of-scope notes. Use a "When" or "Order" column for sequence.
+- **Never put a paragraph after the table that adds to or changes it.** He reads only the table.
+
 ## A PR draft has a hard word limit (2026-10-27)
 
 Bryan, on a PR draft: *"Too many words. Please revise and cut to 1/3 length. Remember this for future or

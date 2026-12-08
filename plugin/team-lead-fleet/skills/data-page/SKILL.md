@@ -49,6 +49,7 @@ Every chart meets these. The step 3 `ux-review` walk checks them.
 - **Size each panel so its slopes are visible**, near 45°, and choose the grid layout to fit that. Do not default to one row per category.
 - **Never use colour without a key.** *"No color use in a chart without legend — that's bad."* Prefer coloured labels that point straight at their category; use a legend only when there is no room for labels.
 - **On a percent chart, put "%" on the axis ticks and on the value labels**, *"so it's clear these are percentages. Without having to look up other info."*
+- **Label every figure Measured or Estimated** in its title, and in its legend heading, click panel and stat row where it has them. The source and date, or the method link, go in the Source line or the About page. The rule `data-analysis.md` defines the two words.
 
 ## No workspace board?
 

@@ -85,6 +85,22 @@ once I go down to the project level, the review queue is a mess."*
 - **When your board has 10 or more open items, send the team-lead your order**, with the items that block
   this week's goals first. Only the plan lead can set ranks, so the team-lead applies your order.
 
+## Keep your board's task page to current work (2026-12-08)
+
+Bryan asked for any board's task page to show only live work, so that he and his collaborators can
+use it. On the two boards measured on 2026-12-04, 978 of the 1,269 tasks shown were done work that
+nothing had archived. He approved this plan on 2026-12-08.
+
+- **Every task sits under a goal that is live this week.** Archive or schedule anything else.
+- **Archive a task in the same turn its work ends.** If it has done-when lines, report the last one
+  met first.
+- **A deferred task gets a return date** with `set_task_schedule`, or it is archived.
+- **File a task only for work someone has committed to.** No speculative tasks.
+- **Clear triage within a day.** The lead places each row under a goal or archives it.
+- **Each lead tidies its own board once a day**, from a schedule it already runs: archive done tasks,
+  clear triage, resolve threads where nothing is owed, and check that its top goal matches today's
+  goals in the weekly plan.
+
 ## A pending PR or reply draft keeps a live test link at the top (2026-10-29)
 
 Bryan, on a PR draft: *"Give me a link to test in the doc."*, then *"always give me a link to test

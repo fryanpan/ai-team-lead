@@ -85,21 +85,25 @@ once I go down to the project level, the review queue is a mess."*
 - **When your board has 10 or more open items, send the team-lead your order**, with the items that block
   this week's goals first. Only the plan lead can set ranks, so the team-lead applies your order.
 
-## Keep your board's task page to current work (2026-12-08)
+## Keep your board's task page to current work (2026-12-07)
 
 Bryan asked for any board's task page to show only live work, so that he and his collaborators can
 use it. On the two boards measured on 2026-12-04, 978 of the 1,269 tasks shown were done work that
-nothing had archived. He approved this plan on 2026-12-08.
+nothing had archived. He approved this plan on 2026-12-07.
 
 - **Every task sits under a goal that is live this week.** Archive or schedule anything else.
-- **Archive a task in the same turn its work ends.** If it has done-when lines, report the last one
-  met first.
+- **Archive a task in the same turn its work ends**, unless it still has an open review item or a
+  thread whose last comment is a person's. Archiving hides those from his queue: leave the task
+  until they close. If it has done-when lines, report the last one met first.
 - **A deferred task gets a return date** with `set_task_schedule`, or it is archived.
 - **File a task only for work someone has committed to.** No speculative tasks.
-- **Clear triage within a day.** The lead places each row under a goal or archives it.
-- **Each lead tidies its own board once a day**, from a schedule it already runs: archive done tasks,
-  clear triage, resolve threads where nothing is owed, and check that its top goal matches today's
-  goals in the weekly plan.
+- **Clear triage within a day.** The lead places each row under a goal or archives it. A task a
+  person filed, or one you parked, is placed under a goal, never archived without asking.
+- **Each lead tidies its own board once a day**, from a schedule it already runs: archive done tasks
+  by the test above, clear triage, resolve threads by the rule on resolving threads below, and check
+  that its top goal matches today's goals in the weekly plan.
+- **When a board's lead is not running, the team-lead archives its done tasks** by the same test, in
+  its daily cleanup.
 
 ## A pending PR or reply draft keeps a live test link at the top (2026-10-29)
 

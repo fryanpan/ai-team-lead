@@ -91,6 +91,13 @@ on the Team Lead board. The run time on that row is the team-lead's choice, not 
   turn, with `rank_review_item` and the queue key `<board>:task-review:<task>:<item>`. Goal order
   decides between goals (section 2); the lead's order decides inside its goal.
 - **Re-rank the whole queue at the end of the run** with what you have, by the rules in section 2.
+- **Check each board's task page against the fleet rule on current work** (`live-feedback-default.md`,
+  2026-12-07): done tasks not archived, triage older than a day, open tasks under a goal that is not
+  live. Add `createdAt` and `updatedAt` to the read for the age; `list_tasks` returns both. Name what
+  you find in that lead's daily message.
+- **For a lead that is not running, archive its done tasks** that have no open review item and no open
+  thread (read threads with `list_threads`). Put the rest of what you found in the run's note, and
+  send it to the lead when it next runs.
 
 ## 6. Match the project order to the open goals every six hours
 

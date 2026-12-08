@@ -85,6 +85,28 @@ once I go down to the project level, the review queue is a mess."*
 - **When your board has 10 or more open items, send the team-lead your order**, with the items that block
   this week's goals first. Only the plan lead can set ranks, so the team-lead applies your order.
 
+## Keep your board's task page to current work (2026-12-07)
+
+Bryan asked for any board's task page to show only live work, so that he and his collaborators can
+use it. On the two boards measured on 2026-12-04, 978 of the 1,269 tasks shown were done work that
+nothing had archived. He approved this plan on 2026-12-07.
+
+- **Every task sits under a goal that is live this week.** Archive or schedule anything else, except
+  a task a person filed: place it under a live goal, or ask.
+- **When a task's work ends, move it to done and archive it in the same turn**, unless an open review
+  item or any open thread on it still waits on a person. An item on a done task is hidden from his
+  queue, so keep that task in progress until they close. If it has done-when lines, report the last
+  one met first.
+- **A deferred task gets a return date** with `set_task_schedule`, or it is archived.
+- **File a task only for work someone has committed to.** No speculative tasks.
+- **Clear triage within a day.** Place each row under a goal and release it with `task_transition`,
+  or archive it. A task a person filed, or one you parked, is placed, never archived without asking.
+- **Each lead tidies its own board once a day**, from a schedule it already runs, or a daily schedule
+  row it adds if it runs none: archive done tasks by the test above, clear triage, and resolve
+  threads by the rule on resolving threads below. If its top goal does not match today's goals in
+  the weekly plan, it tells the team-lead and does not reorder.
+- **When a board's lead is not running, the team-lead tidies for it** in its daily cleanup.
+
 ## A pending PR or reply draft keeps a live test link at the top (2026-10-29)
 
 Bryan, on a PR draft: *"Give me a link to test in the doc."*, then *"always give me a link to test

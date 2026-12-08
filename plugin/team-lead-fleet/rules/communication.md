@@ -51,6 +51,19 @@ quickly (within 1-2s) whenever possible and use only the tools that can move tha
 - **Before that answer, use only tools that return that quickly.** No long command, no board-wide read.
 - **Send anything slower to a background agent or a background shell**, then answer again when it reports.
 
+## A list of asks is ordered by what each answer unblocks (2026-12-04)
+
+Bryan, by voice, on a list of asks grouped by page, as relayed by one lead: *"can you please group instead by the most urgent
+things you need me to unblock right now, so that any long-running processes can get started? I'll come
+back and do the edits and other things that need a bunch of my time later."*
+
+- **Order a list of asks for him by what his answer unblocks.** Do not group it by page or project.
+- **First, quick answers that start long-running work.** Each says what a yes starts.
+- **Then items that need his time**, such as testing, reading and his own edits.
+- **Then what can wait.**
+- **In the review queue this order applies inside his weekly goal order.** A quick answer on a lower
+  goal does not move above a higher goal.
+
 ## Bullets
 
 - One idea per bullet. Never combine two and use bold as a separator.

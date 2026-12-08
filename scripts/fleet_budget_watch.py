@@ -528,6 +528,7 @@ def session_context(path, recent_cutoff):
 # it: every figure this script produced summed the models together. Anything not
 # in the map prints verbatim rather than being folded into "other" -- a model we
 # do not recognise is exactly the one worth seeing by name.
+# model-history: begin (old ids stay so old transcripts get a label)
 MODEL_LABELS = {
     "claude-opus-4-8": "Opus 4.8",
     "claude-opus-5": "Opus 5",
@@ -535,10 +536,12 @@ MODEL_LABELS = {
     "claude-haiku-4-5-20251001": "Haiku",
     "claude-fable-5": "Fable",
     "claude-fable-5-1": "Fable 5.1",
+    "claude-fable-5-2": "Fable 5.2",
     "claude-opus-5-5": "Opus 5.5",
     "claude-sonnet-5-5": "Sonnet 5.5",
     "claude-haiku-5-5": "Haiku 5.5",
 }
+# model-history: end
 
 def model_label(model_id):
     return MODEL_LABELS.get(model_id, model_id) if model_id else "unknown"

@@ -24,8 +24,9 @@ Bryan, 2026-11-10, after a model built from scratch turned out to match a publis
 
    Then it asks which kind of source is obviously missing, and searches that too.
 3. **The agent opens the sources it cites.** It marks any source it did not open, and never invents a title, figure or URL.
-4. **Write three lists at the top of the plan**, or of the analysis notes if there is no plan: **adopt** (methods, tools or data used as they are), **compare against** (results ours must be checked against), **build** (the gap). Below them, every source found, with a link, and every search that found nothing.
-5. **Build only the gap**, and say in the deliverable which method or tool it follows.
+4. **Grade each method before it goes on a list**, as the data-analysis rule says: evidence quality, fit to where it will be used, how it works, and a second agent's check of each source.
+5. **Write three lists at the top of the plan**, or of the analysis notes if there is no plan: **adopt** (methods, tools or data used as they are), **compare against** (results ours must be checked against), **build** (the gap). Below them, every source found, with a link, and every search that found nothing.
+6. **Build only the gap**, and say in the deliverable which method or tool it follows.
 
 **If nothing usable turns up, name the sources searched.** An empty result with no sources named reads as a skipped search.
 

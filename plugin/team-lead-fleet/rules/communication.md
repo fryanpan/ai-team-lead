@@ -64,6 +64,14 @@ back and do the edits and other things that need a bunch of my time later."*
 - **In the review queue this order applies inside his weekly goal order.** A quick answer on a lower
   goal does not move above a higher goal.
 
+**Asks and status are a list, never a paragraph (2026-12-09).** Bryan, on a status doc, as relayed by
+one lead: *"don't give me a giant blob in a paragraph. Ever."*
+
+- **In a status or coordinating doc, put each ask or status on its own line**, with one link, in grouped
+  lists. Never run several requests together in one paragraph.
+- **A coordinating doc covers only the scope its title names.** Put another project's asks on that
+  project's page.
+
 ## Bullets
 
 - One idea per bullet. Never combine two and use bold as a separator.

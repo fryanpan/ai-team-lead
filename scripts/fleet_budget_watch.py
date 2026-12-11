@@ -480,6 +480,51 @@ def main_transcripts(project_dir):
     return glob.glob(os.path.join(project_dir, "*.jsonl"))
 
 
+# Transcripts grow to gigabytes, and this runs every few minutes. Reading each
+# one whole took over a minute and filled the machine's file cache, pushing
+# everybody's apps out to swap. Records are appended in time order, so only the
+# tail can hold a recent turn.
+TAIL_START_BYTES = 8 * 1024 * 1024
+# A record can land a little after a later-stamped one; look this much further.
+TAIL_SLACK = datetime.timedelta(hours=1)
+
+
+def line_time(line):
+    """The record's own timestamp, or None."""
+    try:
+        o = json.loads(line)
+        dt = datetime.datetime.fromisoformat(
+            (o.get("timestamp") or "").replace("Z", "+00:00"))
+        return dt if dt.tzinfo else None
+    except Exception:
+        return None
+
+
+def open_at_tail(path, cutoff, start=None):
+    """Open a transcript at a line from before `cutoff`, as late in the file as
+    doubling finds one. Reads from the top when there is no such line."""
+    f = open(path, "rb")
+    size = os.fstat(f.fileno()).st_size
+    n = start or TAIL_START_BYTES
+    while n < size:
+        f.seek(size - n)
+        f.readline()                     # a part line
+        pos = f.tell()
+        for _ in range(200):             # past records with no timestamp
+            line = f.readline()
+            if not line:
+                break
+            dt = line_time(line)
+            if dt is not None:
+                if dt < cutoff - TAIL_SLACK:
+                    f.seek(pos)
+                    return f
+                break
+        n *= 2
+    f.seek(0)
+    return f
+
+
 def session_context(path, recent_cutoff):
     """(context_tokens, recent_turns) for one session.
 
@@ -493,7 +538,7 @@ def session_context(path, recent_cutoff):
     turns = 0
     seen = set()
     try:
-        f = open(path)
+        f = open_at_tail(path, recent_cutoff)
     except OSError:
         return 0, 0
     with f:
@@ -1065,7 +1110,7 @@ def window_burn(path, cutoff, recent_cutoff=None):
     by_model = {}
     seen = set()
     try:
-        f = open(path)
+        f = open_at_tail(path, cutoff)
     except OSError:
         return (0, 0, {}, 0) if recent_cutoff else (0, 0, {})
     with f:

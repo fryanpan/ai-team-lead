@@ -78,7 +78,7 @@ CONFIG = os.path.join(STATE_DIR, "healthcheck-config.json")
 # local values they need are copied beside them, with the module that reads them.
 LOCAL_CONFIG_DEST = os.path.join(STATE_DIR, "local_config.py")
 LOCAL_VALUES_DEST = os.path.join(STATE_DIR, local_config.DEPLOYED_NAME)
-DEPLOYED_LOCAL_KEYS = ("hive_url",)
+DEPLOYED_LOCAL_KEYS = ("hive_url", "session_tmp_dir")
 # The deployed scripts also need the checkout's own path: the guard to restart
 # the monitor loops, the checker to probe the volume the checkout is on. It is
 # worked out here, as the physical path, and written beside the keys above.

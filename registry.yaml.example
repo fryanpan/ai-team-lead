@@ -64,6 +64,9 @@ local:
   # The Claude Code flag that loads an MCP server as a development channel
   # (`claude --help` lists it). respawn.py passes it for a direct channel server.
   dev_channel_flag: --your-channel-flag
+  # Where sessions keep their scratch folders and command output. Point it at
+  # your largest drive: these files grow and nothing deletes them.
+  session_tmp_dir: ~/claude-tmp
 
 projects:
   my-app:

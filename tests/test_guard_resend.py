@@ -595,6 +595,11 @@ def test_a_run_with_damaged_state_still_revives_reaps_alerts_and_saves(
         calls["reap"] += 1
         return [], []
 
+    def sweep(**kw):
+        # The alert and the saved state come first, and survive it raising.
+        assert calls["alerts"] and calls["saved"]
+        raise OSError("sweep broke")
+
     monkeypatch.setattr(guard.sys, "argv", ["fleet_guard.py"])
     monkeypatch.setattr(guard, "read_metrics", lambda: m)
     monkeypatch.setattr(guard, "load_state", lambda: state)
@@ -602,6 +607,7 @@ def test_a_run_with_damaged_state_still_revives_reaps_alerts_and_saves(
     monkeypatch.setattr(guard, "read_process_table", lambda: [])
     monkeypatch.setattr(guard, "loop_status", loops)
     monkeypatch.setattr(guard, "reap_orphaned_chromes", reap)
+    monkeypatch.setattr(guard, "sweep_chrome_profiles", sweep)
     monkeypatch.setattr(guard, "top_holders", lambda: "holders")
     monkeypatch.setattr(guard, "notify", lambda *a: True)
     monkeypatch.setattr(guard, "hive_alert",
@@ -611,7 +617,9 @@ def test_a_run_with_damaged_state_still_revives_reaps_alerts_and_saves(
     assert guard.main() == 0
     assert (calls["loops"], calls["reap"]) == (1, 1)
     assert calls["alerts"] == ["CRITICAL — swap critical"]
-    assert capsys.readouterr().out.count("state unreadable") == 1
+    out = capsys.readouterr().out
+    assert out.count("state unreadable") == 1
+    assert "CHROME-SWEEP failed: OSError: sweep broke" in out
     (saved,) = calls["saved"]
     assert guard.sanitize_state(saved) == (saved, None)
     assert saved["reported"]["swap"]["band"] == "critical"
@@ -688,6 +696,7 @@ def test_a_raise_the_state_check_did_not_foresee_still_finishes_the_run(
     monkeypatch.setattr(guard, "read_process_table", lambda: [])
     monkeypatch.setattr(guard, "loop_status", lambda: {"some-loop": "up"})
     monkeypatch.setattr(guard, "reap_orphaned_chromes", lambda **kw: ([], []))
+    monkeypatch.setattr(guard, "sweep_chrome_profiles", lambda **kw: None)
     monkeypatch.setattr(guard, "top_holders", lambda: "holders")
     monkeypatch.setattr(guard, "notify", lambda *a: True)
     monkeypatch.setattr(guard, "hive_alert", lambda title, msg: "sent")

@@ -54,7 +54,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -172,6 +174,9 @@ except ImportError as _e:       # the reader itself is a "could not read" too
         return None, _why
 
 REPO_ROOT, REPO_ROOT_ERROR = _try_read(lambda: local_config.repo_root())
+# Where sessions keep scratch files. Unreadable only narrows what the orphan
+# reaper may kill, so it is not an alert.
+SESSION_TMP_DIR, _ = _try_read(lambda: local_config.get("session_tmp_dir"))
 # The folder that holds the checkout. --probe and --selftest list it to see
 # whether the volume it is on can be read from the context they run in.
 CHECKOUTS_DIR = os.path.dirname(REPO_ROOT) if REPO_ROOT else None
@@ -1050,7 +1055,8 @@ def parse_ps_etime(raw):
 
 def is_temp_dir_path(path):
     """True if `path` sits inside a temp directory -- the user's TMPDIR,
-    /var/folders/..., /tmp, or /private/tmp. A profile anywhere else is never
+    /var/folders/..., /tmp, /private/tmp, or the sessions' own scratch folder
+    (`session_tmp_dir` in the local block). A profile anywhere else is never
     a reap candidate, however old or headless the process running it is."""
     if not path:
         return False
@@ -1059,6 +1065,8 @@ def is_temp_dir_path(path):
     if tmpdir_env:
         roots.add(tmpdir_env.rstrip("/"))
     roots.add(tempfile.gettempdir().rstrip("/"))
+    if SESSION_TMP_DIR:
+        roots.add(os.path.expanduser(SESSION_TMP_DIR).rstrip("/"))
     norm = path.rstrip("/")
     return any(norm == r or norm.startswith(r + "/") for r in roots if r)
 
@@ -1169,6 +1177,112 @@ def reap_orphaned_chromes(list_processes=None, min_age_sec=CHROME_ORPHAN_MIN_AGE
         log(f"CHROME-REAP killed pid {o['pid']} profile={o['profile']} "
             f"age={o['age_sec'] // 60}m rss={size}")
     return orphans, killed
+
+
+# Leftover headless Chrome profiles on disk (added 2026-12-10).
+#
+# Chrome in headless mode, launched with no --user-data-dir, makes a scoped_dir*
+# folder here and leaves it behind when the run is killed. 1,178 of them held
+# 15GB of the boot disk. The owner approved deleting them daily: this folder
+# only, scoped_dir* only, over a day old, and not open in any program. The
+# owner's own profiles are in the sibling `Chrome` folder.
+CHROME_HEADLESS_DIR = os.path.join(HOME, "Library", "Application Support",
+                                   "Google", "Chrome-headless")
+CHROME_SWEEP_MIN_AGE_SEC = 24 * 3600
+CHROME_SWEEP_EVERY_SEC = 24 * 3600
+CHROME_SWEEP_MAX_SEC = 60
+CHROME_SWEEP_STAMP = os.path.join(STATE_DIR, "chrome-sweep.stamp")
+
+
+def _list_open_paths():
+    """Every path this user's processes have open, or None if lsof could not
+    say. lsof exits 1 on a harmless warning, so 1 is accepted; a kill signal is
+    not, because the list may be cut short. This process itself always has
+    files open, so no names means it did not work."""
+    try:
+        r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", "-w", "-F", "n", "-u",
+                            str(os.getuid())],
+                           capture_output=True, text=True, errors="replace",
+                           timeout=60)
+    except Exception:
+        return None
+    if r.returncode not in (0, 1):
+        return None
+    names = [ln[1:] for ln in r.stdout.splitlines() if ln.startswith("n/")]
+    return names or None
+
+
+def find_stale_profiles(root, open_paths, now, min_age_sec=CHROME_SWEEP_MIN_AGE_SEC):
+    """The scoped_dir* folders in `root` that are old and not open. Raises
+    OSError when `root` cannot be listed; a missing `root` is just empty."""
+    # A redirected folder could point at something that is not ours to delete.
+    if os.path.realpath(root) != root:
+        raise OSError(f"{root} goes through a symlink")
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return []
+    prefix = root.rstrip("/") + "/"
+    in_use = {p[len(prefix):].split("/", 1)[0]
+              for p in open_paths if p.startswith(prefix)}
+    out = []
+    for name in sorted(names):
+        path = os.path.join(root, name)
+        if not name.startswith("scoped_dir") or name in in_use:
+            continue
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or now - st.st_mtime < min_age_sec:
+            continue
+        out.append(path)
+    return out
+
+
+def sweep_chrome_profiles(root=CHROME_HEADLESS_DIR, stamp=CHROME_SWEEP_STAMP,
+                          now=None, list_open=_list_open_paths,
+                          remove=shutil.rmtree, log=print,
+                          clock=time.monotonic):
+    """Once a day, delete stale headless profiles. Returns the number deleted,
+    or None when it was not due or could not look. Could-not-look is logged,
+    deletes nothing, and is retried on the next run."""
+    now = time.time() if now is None else now
+    try:
+        if 0 <= now - os.stat(stamp).st_mtime < CHROME_SWEEP_EVERY_SEC:
+            return None
+    except FileNotFoundError:
+        pass
+    open_paths = list_open()
+    if open_paths is None:
+        log("CHROME-SWEEP could not read open files -- deleted nothing")
+        return None
+    try:
+        stale = find_stale_profiles(root, open_paths, now)
+    except OSError as e:
+        log(f"CHROME-SWEEP could not read the folder -- deleted nothing: {e}")
+        return None
+    deleted, failed = 0, []
+    stop_at = clock() + CHROME_SWEEP_MAX_SEC
+    for path in stale:
+        if clock() > stop_at:
+            # No stamp, so the next run carries on from here.
+            log(f"CHROME-SWEEP out of time: {deleted} deleted of {len(stale)}, "
+                f"{len(failed)} failed -- the next run continues")
+            return deleted
+        try:
+            remove(path)
+            deleted += 1
+        except OSError as e:
+            failed.append(str(e))
+    log(f"CHROME-SWEEP looked: {deleted} leftover profile(s) deleted, "
+        f"{len(failed)} failed" + (f" (first: {failed[0]})" if failed else ""))
+    try:
+        with open(stamp, "w"):
+            os.utime(stamp, (now, now))
+    except OSError as e:
+        log(f"CHROME-SWEEP could not write its stamp: {e}")
+    return deleted
 
 
 def grade(m, trend=None, paging=None, runaways=(), prev_bands=None):
@@ -1645,6 +1759,14 @@ def main():
     snapshot.update(verdict["memory"])
     save_state(snapshot)
     record_history(snapshot)
+
+    # The disk half of the Chrome leak, at most once a day. Last, so that a slow
+    # lsof or a big backlog cannot hold up the alert or the saved state.
+    sys.stdout.flush()
+    try:
+        sweep_chrome_profiles(log=lambda msg: print(f"[{stamp}] {msg}"))
+    except Exception as e:
+        print(f"[{stamp}] CHROME-SWEEP failed: {type(e).__name__}: {e}")
     return 0
 
 

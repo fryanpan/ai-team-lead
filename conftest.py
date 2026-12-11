@@ -34,6 +34,8 @@ TEST_LOCAL_VALUES = {
     "no_discord_state_dir": os.path.join(tempfile.gettempdir(),
                                          "team-lead-test-empty-discord"),
     "dev_channel_flag": "--test-channel-flag",
+    "session_tmp_dir": os.path.join(tempfile.gettempdir(),
+                                    "team-lead-test-session-tmp"),
     # Not a key of the block: the installer writes the checkout's path into
     # the deployed copy, and this file stands in for that copy.
     "repo_root": "/Volumes/Test/Users/someone/dev/team-lead-checkout",

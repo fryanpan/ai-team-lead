@@ -602,6 +602,7 @@ def test_install_writes_the_checkouts_path_for_the_deployed_scripts(
     assert rc == 0
     deployed = json.loads((root / "local-config.json").read_text())
     assert deployed == {"hive_url": "http://127.0.0.1:8000",
+                        "session_tmp_dir": "~/claude-tmp",
                         "repo_root": os.path.realpath(ROOT)}
     # and the deployed reader hands it to a deployed script
     reader = load("deployed_local_config", str(root / "local_config.py"))

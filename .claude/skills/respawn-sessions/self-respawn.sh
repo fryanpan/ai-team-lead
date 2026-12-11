@@ -118,6 +118,14 @@ case "$TL_WORKSPACE" in
 esac
 kill -0 "$SELF_PID" 2>/dev/null || { echo "ABORT: pid $SELF_PID is not alive (wrong PID?) — not killing anything."; exit 1; }
 
+# Where the new session keeps its scratch files: respawn.py gives every peer the
+# same one. Read here, where failing is free.
+TL_TMP_DIR=$(python3 "$TL_DIR/scripts/local_config.py" session_tmp_dir) && [ -n "$TL_TMP_DIR" ] \
+  || { echo "ABORT: session_tmp_dir could not be read from the local: block of registry.yaml — not killing self."; exit 1; }
+TL_TMP_DIR="${TL_TMP_DIR/#\~/$HOME}"
+{ mkdir -p "$TL_TMP_DIR" && chmod 700 "$TL_TMP_DIR"; } \
+  || { echo "ABORT: could not create $TL_TMP_DIR — not killing self."; exit 1; }
+
 rm -f "$ARMED"
 
 # ---- the detached respawn job ----
@@ -139,7 +147,7 @@ for _ in \$(seq 1 60); do
 done
 sleep 3
 $TMUX_BIN kill-session -t $TL_SESSION 2>/dev/null
-$TMUX_BIN new-session -d -s $TL_SESSION -e CW_AGENT_NAME='$TL_NAME' -e FEEDBACK_AGENT_NAME='$TL_NAME' -e CW_WORKSPACE_ID='$TL_WORKSPACE' -e FEEDBACK_WORKSPACE_ID='$TL_WORKSPACE' -c '$TL_DIR' /bin/zsh -ic $TL_ZSH_CMD_Q
+$TMUX_BIN new-session -d -s $TL_SESSION -e CW_AGENT_NAME='$TL_NAME' -e FEEDBACK_AGENT_NAME='$TL_NAME' -e CW_WORKSPACE_ID='$TL_WORKSPACE' -e FEEDBACK_WORKSPACE_ID='$TL_WORKSPACE' -e CLAUDE_CODE_TMPDIR='$TL_TMP_DIR' -c '$TL_DIR' /bin/zsh -ic $TL_ZSH_CMD_Q
 echo "[\$(date)] spawned tmux:$TL_SESSION (rc=\$?)" >> $LOG
 # Auto-accept startup dialogs.
 # The resume dialog's DEFAULT option is "Resume from summary" — a bare Enter there

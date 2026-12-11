@@ -100,6 +100,7 @@ LOCAL_KEYS = (
     "discord_empty_allowlist",
     "no_discord_state_dir",
     "dev_channel_flag",
+    "session_tmp_dir",
 )
 _LOCAL_VALUES: Optional[Dict[str, str]] = None
 
@@ -1039,6 +1040,22 @@ def account_env() -> List[str]:
     return ["-e", f"CLAUDE_CONFIG_DIR={ACCOUNT_DIR}"] if ACCOUNT_DIR else []
 
 
+def session_tmp_env() -> List[str]:
+    """tmux `-e` args that put a session's scratch folder and command output
+    under the `session_tmp_dir` local value, off the boot disk. Claude Code
+    reads CLAUDE_CODE_TMPDIR at launch, so it has to be in the environment.
+
+    Nothing for a sandboxed lead: the sandbox only knows the default folder, and
+    a moved one would sit outside its rules. Raises OSError when the folder
+    cannot be made; main() calls this before it kills anything."""
+    if SANDBOX_LEAD:
+        return []
+    tmp_dir = os.path.expanduser(local_values()["session_tmp_dir"])
+    os.makedirs(tmp_dir, mode=0o700, exist_ok=True)
+    os.chmod(tmp_dir, 0o700)  # makedirs leaves the mode of an existing folder
+    return ["-e", f"CLAUDE_CODE_TMPDIR={tmp_dir}"]
+
+
 def claude_launcher() -> str:
     """The zsh words that start claude, before its own arguments.
 
@@ -1217,6 +1234,7 @@ def spawn_session_tmux(session_name: str, path: str) -> bool:
         workspace_env = ["-e", f"CW_WORKSPACE_ID={wid}",
                          "-e", f"FEEDBACK_WORKSPACE_ID={wid}"]
     workspace_env += account_env()
+    workspace_env += session_tmp_env()
     try:
         workspace_env += remote_board_env(path, session_name)
     except BoardEnvError as e:
@@ -1739,6 +1757,14 @@ def main() -> int:
             sys.exit("--sandbox takes exactly one target: one --only or one --at")
         SANDBOX_LEAD = args[idx + 1]
         print(f"Sandbox lead: {SANDBOX_LEAD}")
+
+    # Also before anything is killed: a folder that cannot be made (its drive is
+    # not mounted, say) would otherwise fail on the first spawn.
+    try:
+        session_tmp_env()
+    except OSError as e:
+        sys.exit(f"respawn.py: nothing killed, nothing spawned. "
+                 f"session_tmp_dir cannot be used: {e}")
 
     running = get_running_claude_processes()
     self_pid = get_self_pid()

@@ -65,6 +65,7 @@ KEYS = (
     "discord_empty_allowlist",
     "no_discord_state_dir",
     "dev_channel_flag",
+    "session_tmp_dir",
 )
 
 

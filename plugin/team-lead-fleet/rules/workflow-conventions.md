@@ -327,6 +327,21 @@ see a strong reason not to."* He said he has seen the second one "multiple times
 - **Use the same thing.** Deviate only for a strong reason, and name that reason in the plan so it gets
   reviewed before you build.
 
+**A UI control comes from the project's shared components (2026-12-13).** Bryan, after a page shipped
+its own checkboxes where the project had a shared range filter: *"Please encode our range filter design
+into a standard shared UX component that we use everywhere"*, and *"You need better rules for UX design
+so you don't ignore work we've already done."* A written guideline already asked for the shared
+version, and was missed.
+
+- **Before you build a legend, filter, picker, popover or layer list, find the project's shared
+  component for it** and use it. If it lacks something, extend it there, not on your page.
+- **If the project has no shared one, build it as a shared component**, on the project's component
+  library where that library has the control.
+- **A page-local copy of a shared control fails review.**
+- **Each project with a UI keeps a short list of its shared components**: name, purpose, and the
+  owner's words that set it. Add a check that fails when a page draws its own version, because a
+  written guideline alone was not enough.
+
 ### Code review covers every changed file (2026-10-29)
 
 Set by Bryan after a review stopped reading partway through a large diff and a later bot review found

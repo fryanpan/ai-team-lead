@@ -1499,10 +1499,15 @@ def stop_agent_runaways(runaways, me, protect, relist, footprints=None,
         cmd = command_of(pid) or _base(r["comm"])
         cwd = cwd_of(r["session_pid"]) or "unknown"
         cpu = "n/a" if r.get("cpu_avg") is None else f"{r['cpu_avg']}%"
-        desc = (f"pid {pid} cmd={cmd!r} session={cwd} "
-                f"mem={r['mem_mb'] / 1024:.1f}GB({r['mem_src']}) cpu={cpu} "
-                f"reason={r['reason']}")
-        res = dict(r, command=cmd, session_cwd=cwd, desc=desc)
+        facts = (f"session={cwd} "
+                 f"mem={r['mem_mb'] / 1024:.1f}GB({r['mem_src']}) cpu={cpu} "
+                 f"reason={r['reason']}")
+        # The log gets the (masked, shortened) command line. The hive message
+        # gets the program name only: a command line can hold text an agent
+        # fetched from outside, and the hive puts it in the team-lead's context.
+        desc = f"pid {pid} cmd={cmd!r} {facts}"
+        hive_desc = f"pid {pid} name={_base(r['comm'])} {facts}"
+        res = dict(r, command=cmd, session_cwd=cwd, desc=desc, hive_desc=hive_desc)
 
         # Re-check right before the signal: the pid must still be the same
         # process, still a candidate, and (for memory) still over the line.
@@ -1673,8 +1678,9 @@ def agent_reap_alert(summary, prev_failed, now):
             fresh_failed.append(r)
     if not stopped and not fresh_failed:
         return None, None, memory
-    lines = [f"stopped ({r['signal']}) {r['desc']}" for r in stopped]
-    lines += [f"COULD NOT STOP ({r['why']}) {r['desc']}" for r in fresh_failed]
+    # hive_desc, never desc: no command line goes into another agent's context.
+    lines = [f"stopped ({r['signal']}) {r['hive_desc']}" for r in stopped]
+    lines += [f"COULD NOT STOP ({r['why']}) {r['hive_desc']}" for r in fresh_failed]
     bits = []
     if stopped:
         bits.append(f"stopped {len(stopped)}")

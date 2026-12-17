@@ -345,6 +345,18 @@ version, and was missed.
   owner's words that set it. Add a check that fails when a page draws its own version, because a
   written guideline alone was not enough.
 
+### A label in a tool is five words or fewer (2026-12-17)
+
+Bryan, on a map side panel: *"Any time you have any label like this with more than 5 words, you probably
+have a problem."* Asked whether that covers every agent's tools: *"Every agent. If a [label] is more than
+five words, consider if it's possible to shorten. Only go over five if there's no way to do it without
+losing essential info"*.
+
+- **Keep every label, legend entry, button, hint and caption to five words or fewer.**
+- **Go over five only when a shorter label would lose essential information.**
+- **Put the method and the explanation in the tool's About section**, not in labels.
+- **Check the labels before you send him the link.**
+
 ### Code review covers every changed file (2026-10-29)
 
 Set by Bryan after a review stopped reading partway through a large diff and a later bot review found

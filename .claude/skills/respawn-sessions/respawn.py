@@ -323,6 +323,21 @@ TRUST_DIALOG_PATTERNS = [
     "Is this a project you created or one you trust",
     "Yes, I trust this folder",
 ]
+
+# The account-mismatch dialog, shown when a resumed session was started under a
+# different login than the current one. Its DEFAULT is "Exit Claude Code", so a
+# bare Enter kills the session. Found 2026-12-17: after an account switch, ten
+# resumed peers sat at this dialog for three hours because nothing answered it.
+# Answer it by selecting "Continue, and don't ask again ...", then "Continue" on
+# the confirm screen, whose default is "Go Back". Each Enter is sent only after
+# the highlighted line is read back and matches.
+ACCOUNT_DIALOG_PATTERNS = [
+    "This session belongs to another account",
+]
+ACCOUNT_CHOICE = "Continue, and don't ask again"
+ACCOUNT_CONFIRM_MARKER = "Go Back"
+ACCOUNT_CONFIRM_CHOICE = "Continue"
+KEY_SETTLE_SEC = 0.3
 DIALOG_POLL_INTERVAL_SEC = 3.0
 DIALOG_POLL_MAX_ITER = 25  # ~75s of polling — zsh -ic boot is slower than direct binary, dialogs can take 30-50s to appear
 
@@ -1304,6 +1319,44 @@ def tmux_send_enter(session: str) -> bool:
     return tmux_send_keys(session, "Enter")
 
 
+def highlighted_line(pane: str) -> str:
+    """The text of the selected option (the line led by the cursor), or ''."""
+    for line in reversed(dialog_region(pane).splitlines()):
+        t = line.strip()
+        if t.startswith("\u276f"):
+            return t[1:].strip()
+    return ""
+
+
+def select_and_confirm(session: str, target: str, key: str,
+                       max_presses: int = 5) -> bool:
+    """Move the selection with `key` until the highlighted line starts with
+    `target`, then press Enter. Never presses Enter unless the highlighted line
+    was read back and matched. Returns True if Enter was sent."""
+    for _ in range(max_presses + 1):
+        if highlighted_line(tmux_capture_pane(session)).startswith(target):
+            return tmux_send_enter(session)
+        if not tmux_send_keys(session, key):
+            return False
+        time.sleep(KEY_SETTLE_SEC)
+    return False
+
+
+def handle_account_dialog(session: str, region: str) -> Optional[bool]:
+    """Answer the account-mismatch dialog or its confirm screen.
+
+    Returns None when the pane shows neither, otherwise whether keys were sent."""
+    if any(p in region for p in ACCOUNT_DIALOG_PATTERNS):
+        return select_and_confirm(session, ACCOUNT_CHOICE, "Down")
+    # Confirm screen: "Continue" above a preselected "Go Back".
+    lines = [l.strip().lstrip("\u276f").strip() for l in region.splitlines()]
+    if (ACCOUNT_CONFIRM_MARKER in lines and ACCOUNT_CONFIRM_CHOICE in lines
+            and highlighted_line(region) in (ACCOUNT_CONFIRM_MARKER,
+                                              ACCOUNT_CONFIRM_CHOICE)):
+        return select_and_confirm(session, ACCOUNT_CONFIRM_CHOICE, "Up")
+    return None
+
+
 def auto_accept_dialogs_tmux(session_names: List[str],
                              no_compact: bool = False) -> Dict[str, int]:
     """Poll each tmux session for known startup dialogs and dismiss them.
@@ -1342,8 +1395,16 @@ def auto_accept_dialogs_tmux(session_names: List[str],
             # not state. Scrollback is history, not a live dialog.
             if session_is_live(content):
                 continue  # drop from pending permanently
-            if any(p in dialog_region(content) for p in DIALOG_PATTERNS):
-                region = dialog_region(content)
+            region = dialog_region(content)
+            # Checked before the bare-Enter branch: this dialog defaults to
+            # "Exit Claude Code" and its confirm screen to "Go Back".
+            acct = handle_account_dialog(s, region)
+            if acct is not None:
+                if acct:
+                    sent[s] += 1
+                still_pending.add(s)  # confirm screen follows
+                continue
+            if any(p in region for p in DIALOG_PATTERNS):
                 is_resume = any(p in region for p in RESUME_DIALOG_PATTERNS)
                 is_trust = any(p in region for p in TRUST_DIALOG_PATTERNS)
                 ok = (tmux_send_keys(s, "Down", "Enter")

@@ -32,6 +32,10 @@ This section is temporary. Remove it when leads file review items and keep them 
   48 hours, or work stopped until he answers, moves an item up across goals. Say which.
 - **Ranks 1–10 are only things that move this week's goals.** Fleet tooling, design questions
   and nice-to-haves rank 20 and below, or `not-this-week`.
+- **A reply a friend or family member is waiting on ranks in the top 5, whatever its goal.** It
+  takes him minutes, and he replies within 1–2 business days. Never leave one unranked under
+  Chores. Set 2026-12-17, after a friend's address check sat 9 days under Chores. Bryan: *"this
+  should have been near the top my inbox list instead of in a review item buried away"*.
 - **Re-rank the whole queue, not just the new item.** A new ask can push everything below it.
 - **Before you rank an ask, read which task it sits on and what else is open on that task.** A rank
   or an urgent tag can bring the task's other open items up with it. If an unrelated item is open

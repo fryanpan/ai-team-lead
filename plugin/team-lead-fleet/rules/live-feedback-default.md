@@ -188,6 +188,16 @@ one project that prompted it.
   - **Edit in a throwaway worktree off the top of the stack**, the one the dev server serves. Port the
     changes into the right PRs when the review is done.
   - **Confirm live reload works before the review starts.** If it breaks, fixing it comes first.
+  - **Serve the review from a local dev server on a preview branch, not from merged main (2026-12-17).**
+    It runs on this machine, is reached over the tailnet and is shown through the board, so collaborators
+    see it too. A tweak goes there as soon as it renders; no PR or CI sits between his comment and the page.
+  - **Tests and one PR for the whole set come after he pauses.** Each test still fails before its fix and
+    passes after. Outside a live review, the normal PR path stays, since a merge to main is what deploys.
+    A brief to a subagent during a live review says this.
+  - **The lead makes a small tweak itself, one change per comment.** Do not brief a fresh subagent for it.
+  - **Most comments take 2 minutes or less, posting to visible.** Measure it. Over 5 minutes is a defect to
+    find and fix. A request that needs a long rerun, such as a simulation, gets a time estimate in the first
+    reply.
 
 ## A link he tests runs the whole stack from the change (2026-10-28)
 

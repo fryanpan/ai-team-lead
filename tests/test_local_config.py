@@ -395,6 +395,10 @@ def run_guard_main(guard, monkeypatch, loops, state):
     monkeypatch.setattr(guard, "read_process_table", lambda: [])
     monkeypatch.setattr(guard, "loop_status", lambda: dict(loops))
     monkeypatch.setattr(guard, "reap_orphaned_chromes", lambda **kw: ([], []))
+    # The real one reads this machine's process table and can send signals.
+    monkeypatch.setattr(guard, "reap_agent_runaways", lambda *a, **kw: {
+        "status": "checked", "checked": 0, "mem_src": None, "results": [],
+        "samples": {}})
     monkeypatch.setattr(guard, "top_holders", lambda: "holders")
     monkeypatch.setattr(guard, "notify", lambda title, msg: titles.append(title) or True)
     monkeypatch.setattr(guard, "hive_alert", lambda title, msg: "no-config")

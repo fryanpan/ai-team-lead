@@ -119,3 +119,27 @@ def test_numbered_options(monkeypatch):
     p = _install(monkeypatch, FakePane(numbered=True))
     respawn.auto_accept_dialogs_tmux(["s"])
     assert p.screen == "live"
+
+
+def test_no_second_enter_while_confirm_still_drawn(monkeypatch):
+    """A pane that keeps showing the confirm screen after we answered it must
+    get no further key; a second Enter would hit the next prompt."""
+    p = _install(monkeypatch, FakePane())
+    state = {}
+    region = lambda: respawn.dialog_region(p.capture("s"))
+    assert respawn.handle_account_dialog("s", region(), state) is True
+    assert respawn.handle_account_dialog("s", region(), state) is True
+    assert p.screen == "live"
+    keys = list(p.keys)
+    # pane lags: still renders the confirm screen
+    p.screen, p.cursor, p.shown, p.pending = "confirm", 0, ("confirm", 0), 0
+    assert respawn.handle_account_dialog("s", region(), state) is False
+    assert p.keys == keys
+
+
+def test_confirm_screen_ignored_unless_we_answered_first(monkeypatch):
+    p = _install(monkeypatch, FakePane())
+    p.screen, p.cursor = "confirm", 1
+    region = respawn.dialog_region(p.capture("s"))
+    assert respawn.handle_account_dialog("s", region, {}) is None
+    assert p.keys == []

@@ -80,6 +80,7 @@ SELF_CLAIM = re.compile(
 # A board id is random letters, digits, _ and -, so it carries a digit or a
 # capital. That keeps a hyphenated word such as "t-shirt-art" out.
 REVIEW_ID = re.compile(r"(?<![\w-])r-(?=[A-Za-z0-9_-]*[A-Z0-9])[A-Za-z0-9_-]{8,}(?![\w-])")
+DOC_ID = re.compile(r"(?<![\w-])d-(?=[A-Za-z0-9_-]*[A-Z0-9])[A-Za-z0-9_-]{8,}(?![\w-])")
 TASK_ID = re.compile(r"(?<![\w-])t-(?=[A-Za-z0-9_-]*[A-Z0-9])[A-Za-z0-9_-]{8,}(?![\w-])")
 PR_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 # Only "PR #n" or "pull request #n": a bare #n is as often an issue or a step.
@@ -226,6 +227,20 @@ class Sources:
         if not isinstance(d, dict) or not isinstance(d.get("threads"), list):
             raise SourceError(f"threads of {task_id}: no threads list in the answer")
         return d["threads"]
+
+    def suggestions(self, ws, doc_id):
+        """The doc's pending suggested edits, or None when the board has no such doc.
+
+        An accepted or rejected suggestion is gone from the list.
+        """
+        # None on a 404: the doc is not on this board, and may be on another.
+        doc = urllib.parse.quote(doc_id, safe="")
+        d = self._get(f"/workspaces/{ws}/docs/{doc}/suggestions", missing_ok=True)
+        if d is None:
+            return None
+        if not isinstance(d, dict) or not isinstance(d.get("suggestions"), list):
+            raise SourceError(f"suggestions of {doc_id}: no suggestions list in the answer")
+        return d["suggestions"]
 
     def thread(self, ws, doc_id, thread_id):
         doc = urllib.parse.quote(doc_id, safe="")
@@ -375,6 +390,7 @@ class Index:
     """Every task and review item on every board read, by id."""
 
     def __init__(self, boards):
+        self.boards = list(boards)
         self.task = {}
         self.review = {}
         for rows in boards.values():
@@ -589,7 +605,36 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         strong.append(f"a person commented last on an open thread ({fmt_ts(pc.get('ts'))}: "
                       f"\"{str(pc.get('text') or '')[:80]}\") and no agent statement followed")
 
-    # 5. Nothing a person holds.
+    # 5. Docs the claiming statement names, or the task links: a suggested
+    #    edit an agent made waits on a person to accept or reject it. The doc
+    #    is read from the whole statement, since a note often names its doc in
+    #    one sentence and says what waits in another.
+    docs = DOC_ID.findall(whole) + [ln.get("docId") for ln in task.get("links") or []
+                                    if ln.get("kind") == "doc" and ln.get("docId")]
+    for doc in dict.fromkeys(docs):
+        # A task often names a doc that lives on a shared board, so the
+        # task's own board is tried first, then every other board read.
+        sugs, failed = None, False
+        for board in [ws] + [b for b in index.boards if b != ws]:
+            try:
+                sugs = sources.suggestions(board, doc)
+            except SourceError as e:
+                unjudged.append(str(e))
+                failed = True
+                break
+            if sugs is not None:
+                break
+        if failed:
+            continue
+        if sugs is None:
+            unjudged.append(f"names doc {doc}, which is on no board read")
+            continue
+        n = sum(1 for x in sugs if isinstance(x, dict) and not is_person_author(x.get("author")))
+        if n:
+            held.append(f"doc {doc} has {n} suggestion{'s' if n != 1 else ''} "
+                        "waiting for a person to accept or reject")
+
+    # 6. Nothing a person holds.
     if not held and not strong and not weak and not unjudged:
         msg = "the claim names no open item, person-owned task, open PR or open thread"
         answered = [r for r in own if r.get("answer")]

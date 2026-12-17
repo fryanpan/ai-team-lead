@@ -63,9 +63,10 @@ def comment(author, text, ts):
 
 
 class FakeSources:
-    def __init__(self, boards, threads=None, prs=None, linked=None, fail=()):
+    def __init__(self, boards, threads=None, prs=None, linked=None, fail=(), suggestions=None):
         self.boards, self._threads, self._prs = boards, threads or {}, prs or {}
         self._linked, self.fail = linked or {}, set(fail)
+        self._suggestions = suggestions or {}
         self.pr_calls, self.thread_calls = [], []
 
     def tasks(self, ws):
@@ -78,6 +79,13 @@ class FakeSources:
         if ("threads", tid) in self.fail:
             raise bc.SourceError(f"GET threads of {tid}: timed out")
         return self._threads.get(tid, [])
+
+    def suggestions(self, ws, doc):
+        """None when the doc is not on this board, as for the server's 404."""
+        v = self._suggestions.get((ws, doc), self._suggestions.get(doc))
+        if isinstance(v, Exception):
+            raise v
+        return v
 
     def thread(self, ws, doc, thid):
         return self._linked[thid]
@@ -608,3 +616,75 @@ def test_a_branch_named_after_a_task_is_read_as_that_task():
              notes=[note("Pushed branch t-subj01-b. Blocked on r-openitem01.")])
     r = one([t], "t-subj01")
     assert r["verdict"] == bc.CLEARED and r["unjudged"] == []
+
+
+# --- pending doc suggestions -------------------------------------------------------------
+
+def suggestion(author, ts=NOW - HOUR):
+    return {"sid": f"s-{ts}", "author": author, "kind": "replace", "snippet": "a -> b", "ts": ts}
+
+
+SUGGESTING_NOTE = ("Review done on the ride write-up (d-ridedoc1). "
+                   "Waiting for the owner on three suggestions.")
+
+
+def test_a_doc_the_claim_names_with_pending_suggestions_is_held():
+    t = task("t-subj0001", "in-progress", notes=[note(SUGGESTING_NOTE)])
+    r = one([t], "t-subj0001", suggestions={"d-ridedoc1": [suggestion(AGENT)] * 3})
+    assert r["verdict"] == bc.CLEARED
+    assert r["held"] == ["doc d-ridedoc1 has 3 suggestions waiting for a person to accept or reject"]
+
+
+def test_a_linked_doc_with_pending_suggestions_is_held():
+    t = task("t-subj0001", links=[{"kind": "doc", "docId": "d-ridedoc1"}],
+             notes=[note("Waiting on the owner's review.")])
+    r = one([t], "t-subj0001", suggestions={"d-ridedoc1": [suggestion(AGENT)]})
+    assert r["verdict"] == bc.CLEARED
+
+
+def test_a_named_doc_with_no_suggestions_from_an_agent_is_not_held():
+    t = task("t-subj0001", "in-progress", notes=[note(SUGGESTING_NOTE)])
+    r = one([t], "t-subj0001", suggestions={"d-ridedoc1": [suggestion(PERSON)]})
+    assert r["verdict"] == bc.FLAGGED
+
+
+def test_a_named_doc_whose_suggestions_cannot_be_read_is_could_not_judge():
+    t = task("t-subj0001", "in-progress", notes=[note(SUGGESTING_NOTE)])
+    r = one([t], "t-subj0001", suggestions={"d-ridedoc1": bc.SourceError("GET suggestions: HTTP 500")})
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["unjudged"] == ["GET suggestions: HTTP 500"]
+
+
+def test_a_named_doc_on_no_board_read_is_could_not_judge():
+    t = task("t-subj0001", "in-progress", notes=[note(SUGGESTING_NOTE)])
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["unjudged"] == ["names doc d-ridedoc1, which is on no board read"]
+
+
+def test_a_named_doc_on_another_board_is_read_there():
+    t = task("t-subj0001", "in-progress", notes=[note(SUGGESTING_NOTE)])
+    src = FakeSources({WS: [t], "w-board002": []},
+                      suggestions={("w-board002", "d-ridedoc1"): [suggestion(AGENT)]})
+    results, _ = bc.run([WS, "w-board002"], src, NOW, {WS: []})
+    assert results[0]["verdict"] == bc.CLEARED
+
+
+def test_suggestions_are_read_from_the_doc_route(monkeypatch):
+    seen = []
+
+    def fake(url, timeout):
+        seen.append(url)
+        return _Resp(b'{"suggestions": [{"sid": "s-1"}]}')
+    monkeypatch.setattr(bc.urllib.request, "urlopen", fake)
+    assert bc.Sources("http://board.test").suggestions(WS, "d-ridedoc1") == [{"sid": "s-1"}]
+    assert seen == [f"http://board.test/workspaces/{WS}/docs/d-ridedoc1/suggestions"]
+
+
+def test_a_404_on_a_docs_suggestions_means_not_on_this_board(monkeypatch):
+    import urllib.error
+
+    def not_found(url, timeout):
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+    monkeypatch.setattr(bc.urllib.request, "urlopen", not_found)
+    assert bc.Sources("http://board.test").suggestions(WS, "d-ridedoc1") is None

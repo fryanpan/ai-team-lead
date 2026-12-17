@@ -45,6 +45,7 @@ ENV = "TEAM_LEAD_LOCAL_CONFIG"
 # list; tests/test_local_config.py fails when the two differ.
 KEYS = (
     "hive_url",
+    "board_server_url",
     "github_broker_url",
     "notion_receiver_url",
     "notion_tunnel_host",

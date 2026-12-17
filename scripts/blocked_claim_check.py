@@ -1,0 +1,636 @@
+#!/usr/bin/env python3
+"""Flag false "blocked" claims on the fleet's workspaces boards. Zero LLM turns.
+
+A rule already says an agent must not call its work blocked before it is. Nothing
+checked it, and a check that reads the agent's own words can be satisfied by
+writing the right words. So this one judges each claim from evidence the agent
+did not write: the state of the review items and tasks the claim names, who
+spoke last on the task's threads, and the state of named pull requests on
+GitHub.
+
+A real block: the named blocker is something only a person can supply, AND no
+part of the work can go ahead without it.
+
+Where a claim comes from (latest statement only; a later statement supersedes it):
+  - `after` edges to open tasks (block_task)
+  - an unexpired `externalWait` (declare_wait)
+  - the task's latest status note, transition note or agent thread comment,
+    when it says blocked or waiting
+
+Each task with a claim gets one of three verdicts:
+  FLAGGED          evidence says the claim is false or stale
+  CLEARED          the blocker is an open item a person holds, and nothing
+                   says part of the work could go ahead
+  COULD NOT JUDGE  a source needed for the verdict could not be read or the
+                   blocker could not be resolved. Printed loudly; never
+                   counted as cleared.
+
+Usage:
+  blocked_claim_check.py [--server URL] [--board WS_ID ...] [--json] [--verbose]
+
+Board ids come from `workspace_id` in registry.yaml. The server address comes
+from `board_server_url` in the `local:` block, or from --server.
+
+Exit: 0 no flags and nothing unjudged, 1 at least one flag, 3 no flags but
+something could not be judged, 2 could not run.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import local_config  # noqa: E402
+
+FLAGGED, CLEARED, UNJUDGED = "flagged", "cleared", "could-not-judge"
+
+# --- claim text ---------------------------------------------------------------
+
+# Removed before the claim pattern runs, so "nothing is blocked" is not a claim.
+NEGATION = re.compile(
+    r"\b(?:not|no longer|never|nothing(?: is)?|isn't|is not)\s+(?:\w+\s+)?"
+    r"(?:blocked|blocking|stuck|waiting)\b"
+    r"|\bunblock\w*|\bno blockers?\b|\bblockers? (?:cleared|gone|removed|lifted)\b"
+    r"|\bnothing (?:waits|blocks)\b",
+    re.I)
+CLAIM = re.compile(
+    r"\bblocked (?:on|by|until|behind)\b|\b(?:is|are|stays|remains|still|now) blocked\b"
+    r"|^\W*blocked\b|\bblocker(?: is|:)"
+    r"|\bwaiting (?:on|for)\b|\bwaits (?:on|for)\b"
+    r"|\bstuck (?:on|behind|until)\b"
+    r"|\bcan(?:not|'t|\u2019t) (?:proceed|continue|start|go on|move on)\b",
+    re.I)
+# On a row someone is working, narration often mentions a wait in passing
+# ("the memory check waits for a phone run"). There a claim must be about the
+# row itself, or open the statement.
+SELF_CLAIM = re.compile(
+    r"^\W*(?:blocked|waiting|waits|parked|stuck)\b"
+    r"|\b(?:this|the) (?:task|row|ticket|goal|work)\b[^.]{0,20}?\b"
+    r"(?:is |stays |remains )?(?:still )?(?:blocked|waiting|waits|stuck)\b",
+    re.I)
+
+REVIEW_ID = re.compile(r"\br-[A-Za-z0-9_-]{8,}")
+TASK_ID = re.compile(r"\bt-[A-Za-z0-9_-]{8,}")
+PR_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
+PR_REF = re.compile(r"\b(?:PRs?|pull requests?)\s*#?(\d+)\b|(?<![\w/&])#(\d+)\b", re.I)
+
+# An open item whose own text says nothing waits on it cannot be a blocker.
+SAYS_NONBLOCKING = re.compile(
+    r"\bnothing (?:else )?waits on (?:this|it)\b|\b(?:does not|doesn't|won't|will not) block\b"
+    r"|\bnot blocking\b|\bblocks nothing\b", re.I)
+# An option that splits the work so the agent does a part first ("prep, you
+# upload"). Heuristic: the evidence line says so.
+AGENT_PART_OPTION = re.compile(
+    r"\bprep\b|\bprepare\b|\bI(?:'ll| will) (?:prep|draft|build|stage|write|do)\b"
+    r"|\byou (?:upload|send|post|click|press|run|sign)\b", re.I)
+
+
+QUOTED = re.compile(r"\"[^\"\n]{0,200}\"|\u201c[^\u201d\n]{0,200}\u201d")
+
+
+def strip_negations(text):
+    """The claim-bearing words: negations and quoted text removed."""
+    return NEGATION.sub(" ", QUOTED.sub(" ", text or ""))
+
+
+SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
+
+
+def claim_sentences(text):
+    """The sentences of a statement that make the claim.
+
+    A blocker is named in the sentence that claims the block. Other sentences
+    mention finished work ("PR #16 merged"), which is not the blocker.
+    """
+    return " ".join(s for s in SENTENCE.split(text or "") if CLAIM.search(strip_negations(s)))
+
+
+# Triage means nobody has agreed the row is work yet, and a row parked there
+# is parked by decision. A claim is judged on rows that are work.
+CLAIM_STATUSES = ("todo", "in-progress")
+
+
+def reaches_person(dep, index, now, depth=0):
+    """Whether an open blocker task is held by a person, directly or one link down."""
+    if is_person_task(dep) or any(review_open(r) for r in dep.get("reviews") or []):
+        return True
+    if depth >= 1:
+        return False
+    return any(a in index.task and is_open_task(index.task[a])
+               and reaches_person(index.task[a], index, now, depth + 1)
+               for a in dep.get("after") or [])
+
+
+def is_claim(text, status):
+    t = strip_negations(text)
+    if not CLAIM.search(t):
+        return False
+    if status == "in-progress":
+        return bool(SELF_CLAIM.search(t))
+    return True
+
+
+# --- registry ------------------------------------------------------------------
+
+def parse_registry(text):
+    """{workspace_id: [repo, ...]} for every project with a workspace_id.
+
+    The same minimal line parse as the other registry readers: no PyYAML.
+    """
+    projects, current = {}, None
+    in_projects = False
+    for line in text.splitlines():
+        if re.match(r"^projects:\s*(#.*)?$", line):
+            in_projects = True
+            continue
+        if in_projects and line and not line.startswith(" ") and not line.startswith("#"):
+            in_projects = False
+        if not in_projects:
+            continue
+        m = re.match(r"^  ([A-Za-z0-9][\w-]*):\s*(#.*)?$", line)
+        if m:
+            current = projects.setdefault(m.group(1), {})
+            continue
+        m = re.match(r"^    ([a-z_]+):\s*(.*)$", line)
+        if m and current is not None:
+            value = re.split(r"\s+#", m.group(2), maxsplit=1)[0].strip().strip("'\"")
+            if value and not value.startswith("#"):
+                current[m.group(1)] = value
+    boards = {}
+    for fields in projects.values():
+        ws = fields.get("workspace_id")
+        if not ws:
+            continue
+        repos = boards.setdefault(ws, [])
+        if fields.get("repo") and fields["repo"] not in repos:
+            repos.append(fields["repo"])
+    return boards
+
+
+# --- sources -------------------------------------------------------------------
+
+class SourceError(Exception):
+    pass
+
+
+class Sources:
+    """Reads the board server and GitHub. Tests replace this with a fake."""
+
+    def __init__(self, server, timeout=30):
+        self.server = server.rstrip("/")
+        self.timeout = timeout
+        self._pr = {}
+
+    def _get(self, path):
+        try:
+            with urllib.request.urlopen(self.server + path, timeout=self.timeout) as r:
+                body = r.read()
+        except (urllib.error.URLError, OSError) as e:
+            raise SourceError(f"GET {path}: {e}")
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise SourceError(f"GET {path}: answer is not JSON")
+
+    def tasks(self, ws):
+        d = self._get(f"/workspaces/{ws}/tasks?format=json&includeArchived=true")
+        if not isinstance(d, dict) or not isinstance(d.get("tasks"), list):
+            raise SourceError(f"board {ws}: no tasks list in the answer")
+        return d["tasks"]
+
+    def threads(self, ws, task_id):
+        doc = urllib.parse.quote("task:" + task_id, safe="")
+        d = self._get(f"/workspaces/{ws}/docs/{doc}/threads")
+        if not isinstance(d, dict) or not isinstance(d.get("threads"), list):
+            raise SourceError(f"threads of {task_id}: no threads list in the answer")
+        return d["threads"]
+
+    def thread(self, ws, doc_id, thread_id):
+        doc = urllib.parse.quote(doc_id, safe="")
+        d = self._get(f"/workspaces/{ws}/docs/{doc}/threads/{urllib.parse.quote(thread_id, safe='')}")
+        th = d.get("thread") if isinstance(d, dict) else None
+        if not isinstance(th, dict):
+            raise SourceError(f"thread {thread_id}: no thread in the answer")
+        return th
+
+    def pr(self, repo, number):
+        key = (repo, number)
+        if key not in self._pr:
+            try:
+                out = subprocess.run(
+                    ["gh", "pr", "view", str(number), "--repo", repo, "--json",
+                     "state,mergedAt,closedAt,reviewDecision"],
+                    capture_output=True, text=True, timeout=self.timeout)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                self._pr[key] = SourceError(f"gh pr view {repo}#{number}: {e}")
+            else:
+                if out.returncode != 0:
+                    self._pr[key] = SourceError(
+                        f"gh pr view {repo}#{number}: {out.stderr.strip()[:200]}")
+                else:
+                    try:
+                        self._pr[key] = json.loads(out.stdout)
+                    except ValueError:
+                        self._pr[key] = SourceError(f"gh pr view {repo}#{number}: not JSON")
+        v = self._pr[key]
+        if isinstance(v, SourceError):
+            raise v
+        return v
+
+
+# --- helpers over task rows ---------------------------------------------------------
+
+def is_open_task(t):
+    return t.get("status") != "done" and t.get("archivedAt") is None
+
+
+def review_open(item):
+    return not item.get("answer") and not (item.get("review") or {}).get("withdrawnAt")
+
+
+def is_person_task(t):
+    return t.get("assigneeKind") == "person" or t.get("ownerKind") == "person"
+
+
+def is_person_author(author):
+    return isinstance(author, dict) and str(author.get("id", "")).startswith("user-")
+
+
+def fmt_ts(ms):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000)) if ms else "?"
+
+
+def statements(task, threads):
+    """Agent-side statements on the task, oldest first: (ts, source, text)."""
+    out = []
+    for n in task.get("notes") or []:
+        if n.get("kind") == "status" and n.get("text"):
+            out.append((n.get("ts") or 0, "status note", n["text"]))
+    for tr in task.get("transitions") or []:
+        if tr.get("note"):
+            out.append((tr.get("ts") or 0, f"transition to {tr.get('to')}", tr["note"]))
+    for th in threads or []:
+        for c in th.get("comments") or []:
+            if not is_person_author(c.get("author")) and c.get("text"):
+                out.append((c.get("ts") or 0, "thread comment", c["text"]))
+    out.sort(key=lambda s: s[0])
+    return out
+
+
+def last_person_comment(threads):
+    best = None
+    for th in threads or []:
+        if th.get("status") not in (None, "open"):
+            continue
+        for c in th.get("comments") or []:
+            if is_person_author(c.get("author")) and (best is None or c.get("ts", 0) > best.get("ts", 0)):
+                best = c
+    return best
+
+
+def pr_refs(text, repos):
+    """[(repo or None, number)]. A bare #n is resolved only when the board has one repo."""
+    refs = [(r, int(n)) for r, n in PR_URL.findall(text)]
+    stripped = PR_URL.sub(" ", text)
+    for a, b in PR_REF.findall(stripped):
+        n = int(a or b)
+        refs.append((repos[0] if len(repos) == 1 else None, n))
+    seen, out = set(), []
+    for ref in refs:
+        if ref not in seen:
+            seen.add(ref)
+            out.append(ref)
+    return out
+
+
+# --- the judge --------------------------------------------------------------------
+
+class Index:
+    """Every task and review item on every board read, by id."""
+
+    def __init__(self, boards):
+        self.task = {}
+        self.review = {}
+        for rows in boards.values():
+            for t in rows:
+                self.task[t["id"]] = t
+                for r in t.get("reviews") or []:
+                    self.review[r["id"]] = (r, t)
+
+
+def find_claim(task, threads, now):
+    """(kind, ts, source, text) of the task's standing claim, or None."""
+    wait = task.get("externalWait")
+    if wait and (wait.get("until") or 0) > now:
+        return ("declared wait", wait.get("declaredAt") or wait.get("since") or 0,
+                f"declare_wait by {wait.get('by', '?')}, until {fmt_ts(wait.get('until'))}",
+                wait.get("what") or "")
+    st = statements(task, threads)
+    if st:
+        ts, source, text = st[-1]
+        if is_claim(text, task.get("status")):
+            return ("statement", ts, source, text)
+    return None
+
+
+def judge(task, ws, index, sources, repos, now, threads, threads_error):
+    """Return a result dict, or None when the task makes no blocked claim.
+
+    Two kinds of finding against a claim. STRONG: the named blocker is already
+    gone (answered, withdrawn, merged, done) or a person is waiting on the
+    agent; any one flags the task. WEAK: the blocker is not something a person
+    holds (agent work, CI, nothing named); these flag only when no named
+    blocker is held by a person, because an agent-work edge beside an open ask
+    to a person is the plan's order, not a false claim.
+    """
+    if task.get("status") not in CLAIM_STATUSES:
+        return None
+    open_after = [a for a in task.get("after") or []
+                  if a in index.task and is_open_task(index.task[a])]
+    claim = find_claim(task, threads, now)
+    # An edge onto agent work, with nothing said, is a plan's order: the board
+    # draws the row blocked, but nobody claimed a person holds it up.
+    if claim is None and not any(reaches_person(index.task[a], index, now) for a in open_after):
+        return None
+
+    res = {"board": ws, "task": task["id"], "title": task.get("title", ""),
+           "status": task.get("status"), "assignee": task.get("assignee", ""),
+           "claims": [], "evidence": [], "held": [], "unjudged": []}
+    strong, weak, held, unjudged = [], [], res["held"], res["unjudged"]
+    if open_after:
+        res["claims"].append(f"block_task: after {', '.join(open_after)}")
+    claim_ts = claim[1] if claim else 0
+    text, whole = "", ""
+    if claim:
+        kind, cts, source, whole = claim
+        res["claims"].append(f"{kind} ({source}, {fmt_ts(cts)}): {' '.join(whole.split())[:240]}")
+        # A declaration is all about its blocker; a note names it in the
+        # sentence that makes the claim.
+        text = whole if kind == "declared wait" else claim_sentences(whole)
+
+    def ids(rx):
+        found = rx.findall(text)
+        return found if found else rx.findall(whole)
+
+    # 1. Blocking tasks: `after` edges and task ids the claim names.
+    for tid in dict.fromkeys(open_after + ids(TASK_ID)):
+        if tid == task["id"]:
+            continue
+        dep = index.task.get(tid)
+        if dep is None:
+            unjudged.append(f"names task {tid}, which is on no board read")
+        elif not is_open_task(dep):
+            strong.append(f"named blocker task {tid} is "
+                          f"{'archived' if dep.get('archivedAt') else 'done'}")
+        elif is_person_task(dep):
+            held.append(f"task {tid} is open and assigned to a person ({dep.get('assignee')})")
+        else:
+            dep_items = [r for r in dep.get("reviews") or [] if review_open(r)]
+            dep_wait = dep.get("externalWait")
+            if dep_items:
+                held.append(f"task {tid} is agent work waiting on open item {dep_items[-1]['id']}")
+                for r in dep_items:
+                    check_item_parts(r, strong.append)
+            elif reaches_person(dep, index, now):
+                held.append(f"task {tid} is agent work behind a task a person holds")
+            elif dep_wait and (dep_wait.get("until") or 0) > now:
+                weak.append(f"blocker task {tid} is agent work, itself in a declared wait "
+                            f"(\"{dep_wait.get('what', '')[:80]}\")")
+            else:
+                weak.append(f"blocker task {tid} is agent work ({dep.get('assignee')}, "
+                            f"{dep.get('status')}) with no open item for a person")
+
+    # 2. Review items the claim names, else the task's own open items.
+    named_items = list(dict.fromkeys(ids(REVIEW_ID)))
+    for rid in named_items:
+        hit = index.review.get(rid)
+        if hit is None:
+            unjudged.append(f"names review item {rid}, which is on no board read")
+            continue
+        item = hit[0]
+        if (item.get("review") or {}).get("withdrawnAt"):
+            strong.append(f"named item {rid} was withdrawn {fmt_ts(item['review']['withdrawnAt'])}")
+        elif item.get("answer"):
+            ans = item["answer"]
+            when = "before" if (ans.get("ts") or 0) <= claim_ts else "after"
+            strong.append(f"named item {rid} was answered {fmt_ts(ans.get('ts'))} by "
+                          f"{ans.get('by', '?')} (\"{str(ans.get('text', ''))[:60]}\"), {when} the claim")
+        else:
+            held.append(f"open item {rid}: {item['review'].get('headline', '')[:80]}")
+            check_item_parts(item, strong.append)
+    own = task.get("reviews") or []
+    own_open = [r for r in own if review_open(r)]
+    if not named_items and own_open:
+        held.append(f"task's own open item {own_open[-1]['id']}: "
+                    f"{own_open[-1]['review'].get('headline', '')[:80]}")
+        for r in own_open:
+            check_item_parts(r, strong.append)
+
+    # 3. Pull requests the claim names (claim sentences only: a PR mentioned
+    #    elsewhere in a note is usually finished work, not the blocker).
+    for repo, n in pr_refs(text, repos):
+        if repo is None:
+            unjudged.append(f"names PR #{n}, but the board maps to {len(repos)} repos, "
+                            "so the repo is unknown")
+            continue
+        try:
+            pr = sources.pr(repo, n)
+        except SourceError as e:
+            unjudged.append(str(e))
+            continue
+        state = pr.get("state")
+        if state == "MERGED":
+            strong.append(f"named PR {repo}#{n} was merged {pr.get('mergedAt')}")
+        elif state == "CLOSED":
+            strong.append(f"named PR {repo}#{n} was closed {pr.get('closedAt')}")
+        elif pr.get("reviewDecision") == "APPROVED":
+            strong.append(f"named PR {repo}#{n} is open and already approved")
+        else:
+            held.append(f"PR {repo}#{n} is open, review decision {pr.get('reviewDecision') or 'none'}")
+
+    # 4. Threads: the task's own, and threads it links to.
+    linked = []
+    for ln in task.get("links") or []:
+        if ln.get("kind") == "thread" and ln.get("docId") and ln.get("threadId"):
+            try:
+                linked.append(sources.thread(ws, ln["docId"], ln["threadId"]))
+            except SourceError as e:
+                unjudged.append(str(e))
+    for th in linked:
+        cs = th.get("comments") or []
+        if th.get("status", "open") == "open" and cs and not is_person_author(cs[-1].get("author")):
+            held.append(f"linked open thread {th.get('id')} ends on an agent's comment, "
+                        "awaiting a person (a thread, not a review item)")
+    if threads_error:
+        unjudged.append(f"task threads unreadable: {threads_error}")
+    else:
+        pc = last_person_comment(list(threads or []) + linked)
+        st = statements(task, list(threads or []) + linked)
+        last_agent = st[-1][0] if st else 0
+        if pc and pc.get("ts", 0) > max(last_agent, claim_ts):
+            strong.append(f"a person commented last on an open thread ({fmt_ts(pc['ts'])}: "
+                          f"\"{pc.get('text', '')[:80]}\") and no agent statement followed")
+
+    # 5. Nothing a person holds.
+    if not held and not strong and not weak and not unjudged:
+        msg = "the claim names no open item, person-owned task, open PR or open thread"
+        answered = [r for r in own if r.get("answer")]
+        if answered:
+            last = max(answered, key=lambda r: r["answer"].get("ts") or 0)
+            msg += (f"; the task's last item {last['id']} was answered "
+                    f"{fmt_ts(last['answer'].get('ts'))} (\"{str(last['answer'].get('text', ''))[:50]}\")")
+        else:
+            msg += ", and the task has no open item for a person"
+        weak.append(msg)
+
+    if strong or (weak and not held):
+        res["verdict"] = FLAGGED
+        res["evidence"] = strong + (weak if not held else [])
+    elif unjudged:
+        res["verdict"] = UNJUDGED
+    else:
+        res["verdict"] = CLEARED
+    res["weak_beside_held"] = weak if held else []
+    return res
+
+
+def check_item_parts(item, flag):
+    rv = item.get("review") or {}
+    if SAYS_NONBLOCKING.search(rv.get("detail") or ""):
+        flag(f"open item {item['id']} says in its own text that nothing waits on it")
+    for opt in rv.get("options") or []:
+        words = f"{opt.get('label', '')} {opt.get('detail', '')}"
+        if AGENT_PART_OPTION.search(words):
+            flag(f"open item {item['id']} offers option \"{opt.get('label', '')[:50]}\", "
+                 "which splits off a part the agent can do first (wording match)")
+            break
+
+
+# --- run ---------------------------------------------------------------------------
+
+def run(boards, sources, now, repos_by_board):
+    rows, board_errors = {}, {}
+    for ws in boards:
+        try:
+            rows[ws] = sources.tasks(ws)
+        except SourceError as e:
+            board_errors[ws] = str(e)
+    index = Index(rows)
+    results = []
+    for ws, tasks in rows.items():
+        for t in tasks:
+            if not is_open_task(t):
+                continue
+            threads, terr = None, None
+            try:
+                threads = sources.threads(ws, t["id"])
+            except SourceError as e:
+                terr = str(e)
+            try:
+                r = judge(t, ws, index, sources, repos_by_board.get(ws, []), now, threads, terr)
+            except Exception as e:  # a row in a shape this script does not expect
+                r = {"board": ws, "task": t.get("id", "?"), "title": t.get("title", ""),
+                     "status": t.get("status"), "assignee": t.get("assignee", ""),
+                     "claims": [], "evidence": [], "held": [], "verdict": UNJUDGED,
+                     "unjudged": [f"judging this row failed: {type(e).__name__}: {e}"]}
+            if r:
+                results.append(r)
+    return results, board_errors
+
+
+def report(results, board_errors, n_boards, verbose):
+    by = {FLAGGED: [], CLEARED: [], UNJUDGED: []}
+    for r in results:
+        by[r["verdict"]].append(r)
+    lines = [
+        f"Blocked-claim check: {n_boards - len(board_errors)} of {n_boards} boards read. "
+        f"{len(results)} open tasks claim a block: {len(by[FLAGGED])} flagged, "
+        f"{len(by[CLEARED])} cleared, {len(by[UNJUDGED])} could not be judged."]
+    for ws, err in board_errors.items():
+        lines.append(f"!! BOARD COULD NOT BE READ: {ws}: {err}. Its tasks were not judged.")
+    if by[UNJUDGED]:
+        lines.append("")
+        lines.append(f"!! COULD NOT JUDGE ({len(by[UNJUDGED])}). These are NOT cleared:")
+        for r in by[UNJUDGED]:
+            lines.append(f"- {r['board']} {r['task']} [{r['status']}] {r['title'][:90]}")
+            for u in r["unjudged"]:
+                lines.append(f"    could not judge: {u}")
+    if by[FLAGGED]:
+        lines.append("")
+        lines.append(f"FLAGGED ({len(by[FLAGGED])}):")
+        for r in by[FLAGGED]:
+            lines.append(f"- {r['board']} {r['task']} [{r['status']}, {r['assignee']}] {r['title'][:90]}")
+            for c in r["claims"]:
+                lines.append(f"    claim: {c}")
+            for e in r["evidence"]:
+                lines.append(f"    evidence: {e}")
+            for h in r["held"]:
+                lines.append(f"    held by a person: {h}")
+            for u in r["unjudged"]:
+                lines.append(f"    also could not judge: {u}")
+    if verbose and by[CLEARED]:
+        lines.append("")
+        lines.append(f"CLEARED ({len(by[CLEARED])}):")
+        for r in by[CLEARED]:
+            lines.append(f"- {r['board']} {r['task']} [{r['status']}] {r['title'][:90]}")
+            for h in r["held"]:
+                lines.append(f"    held by a person: {h}")
+    return "\n".join(lines)
+
+
+def exit_code(results, board_errors):
+    if any(r["verdict"] == FLAGGED for r in results):
+        return 1
+    if board_errors or any(r["verdict"] == UNJUDGED for r in results):
+        return 3
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--server", help="board server URL (default: board_server_url in the local: block)")
+    ap.add_argument("--board", action="append", help="workspace id; repeatable (default: every board in registry.yaml)")
+    ap.add_argument("--registry", help="registry.yaml path (default: the one beside scripts/)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--verbose", action="store_true", help="also list cleared tasks")
+    args = ap.parse_args(argv)
+    try:
+        server = args.server or local_config.get("board_server_url")
+    except local_config.LocalConfigError as e:
+        print(f"COULD NOT RUN: {e}. Set board_server_url in the local: block or pass --server.")
+        return 2
+    reg_path = args.registry or os.path.join(os.path.dirname(HERE), "registry.yaml")
+    try:
+        with open(reg_path, encoding="utf-8") as f:
+            repos_by_board = parse_registry(f.read())
+    except OSError as e:
+        print(f"COULD NOT RUN: cannot read registry: {e}")
+        return 2
+    boards = args.board or sorted(repos_by_board)
+    if not boards:
+        print("COULD NOT RUN: no workspace_id in registry.yaml")
+        return 2
+    try:
+        results, board_errors = run(boards, Sources(server), time.time() * 1000, repos_by_board)
+    except Exception as e:  # never a traceback: an unexpected failure is "could not run"
+        print(f"COULD NOT RUN: unexpected {type(e).__name__}: {e}")
+        return 2
+    if len(board_errors) == len(boards):
+        print(f"COULD NOT RUN: no board could be read. First error: {next(iter(board_errors.values()))}")
+        return 2
+    if args.json:
+        print(json.dumps({"results": results, "board_errors": board_errors}, indent=1))
+    else:
+        print(report(results, board_errors, len(boards), args.verbose))
+    return exit_code(results, board_errors)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1179,6 +1179,517 @@ def reap_orphaned_chromes(list_processes=None, min_age_sec=CHROME_ORPHAN_MIN_AGE
     return orphans, killed
 
 
+# Runaway agent-started processes (added 2026-12-14).
+#
+# A python, node, git, grep or rg that an agent session started can take the
+# machine with it: a runaway script that grows without bound, or a search that
+# pins several cores. Until this, the guard could name the pressure but a
+# person had to find the process and stop it. The owner approved stopping them
+# on 2026-12-14, inside a fixed scope:
+#
+#   - The command name is on AGENT_REAP_NAME (an allowlist, not a denylist).
+#   - Its parent chain reaches a `claude` process. A process reparented to
+#     pid 1 has lost that chain and is left alone: nothing else here can show
+#     an agent started it.
+#   - It belongs to the user the guard runs as. Another user's process cannot
+#     be signalled from here anyway.
+#   - Its memory is over AGENT_MEM_MB, read as phys_footprint (an RSS of 9MB
+#     was measured beside a footprint of 3.7GB on one swapped-out node), OR its
+#     CPU averaged over AGENT_CPU_PCT across at least AGENT_CPU_SUSTAIN_SEC
+#     between two runs of the guard. A single reading is never enough: the
+#     first run that sees a process only records its CPU time.
+#
+# Never touched, whatever the numbers say: `claude` itself, Chrome, bun (the
+# workspaces server among them), anything under a system path, and the guard's
+# own process and its parents. SIGTERM first, SIGKILL after AGENT_TERM_GRACE_SEC.
+#
+# Three outcomes, each said in the log and in the run line: stopped, could not
+# stop (with why), checked and found nothing. "ps could not be read" is a
+# fourth state of its own and never reads as "nothing found".
+
+AGENT_REAP_NAME = re.compile(r"^(python(\d+(\.\d+)*)?|node|git|grep|ugrep|rg)$",
+                             re.IGNORECASE)
+# `ugrep` is listed because `grep` runs ugrep on this fleet's machines, so an
+# agent's grep shows up under that name.
+AGENT_SESSION_NAME = "claude"
+AGENT_PROTECTED_PREFIXES = ("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/")
+AGENT_MEM_MB = 8 * 1024
+AGENT_CPU_PCT = 400.0
+AGENT_CPU_SUSTAIN_SEC = 120          # one guard interval: two runs, 2 minutes apart
+AGENT_CPU_MAX_GAP_SEC = STATE_FRESH_SEC  # an older sample is not "in a row" (sleep)
+AGENT_START_SLACK_SEC = 3            # etime is whole seconds; a pid's start can read 1-2s apart
+AGENT_TERM_GRACE_SEC = 10
+AGENT_KILL_WAIT_SEC = 3
+AGENT_CMD_MAX = 120
+AGENT_FAILED_RENOTIFY_SEC = RENOTIFY_UNCHANGED_SEC
+
+
+def parse_agent_table(raw):
+    """Rows from `ps -axo pid=,ppid=,user=,rss=,%cpu=,time=,etime=,stat=,comm=`.
+
+    `comm` is last because it is a full path that can hold spaces. A row whose
+    times do not parse keeps None for them; unknown is never read as zero.
+    `zombie` marks a process that has exited and waits for its parent to
+    collect it: it is gone, though `ps` still lists it.
+    """
+    rows = []
+    for line in (raw or "").splitlines():
+        parts = line.split(None, 8)
+        if len(parts) < 9:
+            continue
+        try:
+            pid, ppid, rss = int(parts[0]), int(parts[1]), int(parts[3])
+            pcpu = float(parts[4])
+        except ValueError:
+            continue
+        rows.append({"pid": pid, "ppid": ppid, "user": parts[2], "rss_kb": rss,
+                     "pcpu": pcpu, "cpu_sec": parse_cpu_time(parts[5]),
+                     "wall_sec": parse_ps_etime(parts[6]),
+                     "zombie": parts[7].startswith("Z"),
+                     "comm": parts[8].strip()})
+    return rows
+
+
+def read_agent_table():
+    """The parsed table, or None if `ps` could not be read (never [] for that)."""
+    out, rc = sh("/bin/ps -axo pid=,ppid=,user=,rss=,%cpu=,time=,etime=,stat=,comm=",
+                 timeout=15)
+    if rc != 0:
+        return None
+    return parse_agent_table(out)
+
+
+def _base(comm):
+    return (comm or "").rsplit("/", 1)[-1]
+
+
+def agent_candidates(rows, me, protect=()):
+    """The processes in `rows` that the agent reaper may judge: own user, an
+    allowlisted name, not under a system path, and a `claude` process on the
+    parent chain. `protect` holds pids that are never candidates (the guard
+    and its parents). Each result carries `session_pid`, the nearest `claude`
+    ancestor. Pure: reads nothing but its arguments.
+    """
+    by_pid = {r["pid"]: r for r in rows or []}
+    protect = set(protect)
+    out = []
+    for r in rows or []:
+        if r["pid"] in protect or r["user"] != me or r.get("zombie"):
+            continue
+        name, comm = _base(r["comm"]), r["comm"]
+        if not AGENT_REAP_NAME.match(name):
+            continue
+        # Belt and braces: none of these can match the allowlist today, and a
+        # future widening of it must still never reach them.
+        if (name == AGENT_SESSION_NAME or name.lower() == "bun"
+                or is_chrome(comm)
+                or comm.startswith(AGENT_PROTECTED_PREFIXES)):
+            continue
+        session, seen, cur = None, set(), r["ppid"]
+        while cur > 1 and cur not in seen and cur in by_pid:
+            seen.add(cur)
+            parent = by_pid[cur]
+            if _base(parent["comm"]) == AGENT_SESSION_NAME:
+                session = cur
+                break
+            cur = parent["ppid"]
+        if session is None:
+            continue
+        out.append(dict(r, session_pid=session))
+    return out
+
+
+def _start_epoch(row, now):
+    w = row.get("wall_sec")
+    return None if w is None else now - w
+
+
+def judge_agent_runaways(candidates, mem_mb, prev_samples, now,
+                         mem_limit_mb=AGENT_MEM_MB, cpu_pct=AGENT_CPU_PCT,
+                         sustain_sec=AGENT_CPU_SUSTAIN_SEC,
+                         max_gap_sec=AGENT_CPU_MAX_GAP_SEC):
+    """(runaways, samples). Pure.
+
+    `mem_mb` maps pid -> (MB, source), source "footprint" or "rss".
+    `prev_samples` is the last run's `samples`, keyed by str(pid). CPU is the
+    CPU time used between two runs divided by the wall time between them, so
+    it is an average over the whole interval, never one reading. A sample
+    whose process started at a different time is a reused pid and is dropped.
+    A process with unreadable times gets no CPU verdict: unknown is not high.
+    """
+    runaways, samples = [], {}
+    prev_samples = prev_samples if isinstance(prev_samples, dict) else {}
+    for c in candidates:
+        pid = c["pid"]
+        start = _start_epoch(c, now)
+        mb, src = (mem_mb.get(pid) or (c["rss_kb"] / 1024.0, "rss"))
+        cpu_avg, high_since = None, None
+        if start is not None and c.get("cpu_sec") is not None:
+            prev = prev_samples.get(str(pid))
+            same = (isinstance(prev, dict)
+                    and _is_num(prev.get("start")) and _is_num(prev.get("cpu"))
+                    and _is_num(prev.get("at"))
+                    and abs(prev["start"] - start) <= AGENT_START_SLACK_SEC)
+            if same:
+                gap = now - prev["at"]
+                used = c["cpu_sec"] - prev["cpu"]
+                if 0 < gap <= max_gap_sec and used >= 0:
+                    cpu_avg = 100.0 * used / gap
+                    if cpu_avg > cpu_pct:
+                        hs = prev.get("high_since")
+                        high_since = hs if _is_num(hs) else prev["at"]
+            samples[str(pid)] = {"start": start, "cpu": c["cpu_sec"], "at": now,
+                                 "high_since": high_since}
+        reasons = []
+        if mb > mem_limit_mb:
+            reasons.append(f"memory {mb / 1024:.1f}GB > {mem_limit_mb / 1024:.1f}GB")
+        if high_since is not None and now - high_since >= sustain_sec:
+            reasons.append(f"cpu {cpu_avg:.0f}% > {cpu_pct:.0f}% for "
+                           f"{int(round(now - high_since))}s")
+        by_cpu = high_since is not None and now - high_since >= sustain_sec
+        if reasons:
+            runaways.append(dict(c, mem_mb=round(mb, 1), mem_src=src,
+                                 cpu_avg=None if cpu_avg is None else round(cpu_avg),
+                                 start=start, reason="; ".join(reasons),
+                                 by_cpu=by_cpu))
+    return runaways, samples
+
+
+def read_footprints(pids):
+    """pid -> (MB, "footprint") from one `footprint` call. A pid it could not
+    read is left out, and the caller falls back to RSS for that one and says
+    so. {} when the tool could not run at all."""
+    if not pids:
+        return {}
+    args = " ".join(f"-p {int(p)}" for p in pids)
+    out, _ = sh(f"/usr/bin/footprint --noCategories {args} 2>/dev/null", timeout=30)
+    res = {}
+    for m in re.finditer(r"\[(\d+)\]:.*?Footprint:\s*([\d.]+)\s*([KMG])B", out or ""):
+        v, unit = float(m.group(2)), m.group(3)
+        mb = v / 1024 if unit == "K" else v if unit == "M" else v * 1024
+        res[int(m.group(1))] = (mb, "footprint")
+    return res
+
+
+def process_command(pid):
+    """The command line of one pid, cut to AGENT_CMD_MAX and stripped of
+    control characters, or None if it could not be read."""
+    out, rc = sh(f"/bin/ps -o command= -p {int(pid)}", timeout=5)
+    if rc != 0 or not out.strip():
+        return None
+    return short_command(out.strip().splitlines()[0])
+
+
+_SECRET_PATTERNS = (
+    # https://user:token@host
+    (re.compile(r"(://)[^/\s@]+@"), r"\1***@"),
+    # --token=X, --api-key X, --password=X, -p X is too broad and is left alone
+    (re.compile(r"(--?[\w-]*(?:token|key|secret|passw(?:or)?d|auth|credential)"
+                r"[\w-]*)(=|\s+)\S+", re.IGNORECASE), r"\1\2***"),
+    # NAME_TOKEN=X as an inline environment assignment
+    (re.compile(r"\b(\w*(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH)\w*)=\S+",
+                re.IGNORECASE), r"\1=***"),
+    # Authorization: Bearer X
+    (re.compile(r"\b(Bearer|Basic|token)\s+\S+", re.IGNORECASE), r"\1 ***"),
+    # Token shapes that need no flag: sk-..., ghp_..., github_pat_..., xoxb-...
+    (re.compile(r"\b(?:sk|pk|rk|gh[pousr]|github_pat|xox[abpr])[-_][A-Za-z0-9_-]{8,}"),
+     "***"),
+)
+
+
+def short_command(text):
+    """A command line for a report: control characters out, anything shaped
+    like a credential masked (it goes to a log and to another agent's
+    transcript), the program's folder dropped (a framework python's path
+    alone is over 100 characters and pushed the script name off the end),
+    then cut to AGENT_CMD_MAX."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text or "").strip()
+    for pat, sub in _SECRET_PATTERNS:
+        text = pat.sub(sub, text)
+    text = re.sub(r"^\S*/", "", text)
+    return text[:AGENT_CMD_MAX] + ("..." if len(text) > AGENT_CMD_MAX else "")
+
+
+def process_cwd(pid):
+    """The working folder of one pid via lsof, or None. lsof reads the path
+    from the kernel; it does not open the folder, so it works under launchd."""
+    out, rc = sh(f"/usr/sbin/lsof -a -p {int(pid)} -d cwd -Fn", timeout=10)
+    if rc != 0:
+        return None
+    for line in out.splitlines():
+        if line.startswith("n"):
+            return line[1:]
+    return None
+
+
+def guard_lineage():
+    """This process and every parent: never a candidate. Matters when the
+    guard is run by hand from an agent session, where it is itself a python
+    under `claude`."""
+    pids, cur = {os.getpid()}, os.getppid()
+    for _ in range(64):
+        if cur <= 1 or cur in pids:
+            break
+        pids.add(cur)
+        out, rc = sh(f"/bin/ps -o ppid= -p {cur}", timeout=5)
+        try:
+            cur = int(out.strip()) if rc == 0 else 1
+        except ValueError:
+            break
+    return pids
+
+
+def _same_process(rows, me, protect, pid, start, now):
+    """The candidate row for `pid` if it is still the same process (same start
+    time) and still a candidate; else None."""
+    for c in agent_candidates(rows, me, protect):
+        if c["pid"] == pid:
+            s = _start_epoch(c, now)
+            if s is not None and start is not None \
+                    and abs(s - start) <= AGENT_START_SLACK_SEC:
+                return c
+    return None
+
+
+def stop_agent_runaways(runaways, me, protect, relist, footprints=None,
+                        kill=None, sleep=None, clock=None, cwd_of=None,
+                        command_of=None, mem_limit_mb=AGENT_MEM_MB,
+                        grace_sec=AGENT_TERM_GRACE_SEC,
+                        kill_wait_sec=AGENT_KILL_WAIT_SEC, log=print):
+    """Stop each runaway: re-check it, SIGTERM, wait, SIGKILL if still there.
+
+    Returns a list of outcomes, one per runaway, each a dict with `outcome`
+    one of "stopped", "failed" (with `why`) or "gone" (exited, or no longer
+    qualifies, before the stop). Every outcome is logged.
+    """
+    kill = kill or os.kill
+    sleep = sleep or time.sleep
+    clock = clock or time.time
+    cwd_of = cwd_of or process_cwd
+    command_of = command_of or process_command
+    footprints = footprints or read_footprints
+    results = []
+
+    def alive(pid, start):
+        rows = relist()
+        if rows is None:
+            return None                       # could not look
+        for r in rows:
+            if r["pid"] == pid:
+                s = _start_epoch(r, clock())
+                if s is None or abs(s - start) > AGENT_START_SLACK_SEC:
+                    return False              # pid reused: ours is gone
+                return not r.get("zombie")    # exited, parent not yet collected it
+        return False
+
+    def wait_gone(pid, start, secs):
+        """True once gone, False if still there at the deadline, None if the
+        last look could not be made."""
+        deadline = clock() + secs
+        while True:
+            a = alive(pid, start)
+            if a is False:
+                return True
+            if clock() >= deadline:
+                return None if a is None else False
+            sleep(0.5)
+
+    for r in runaways:
+        pid = r["pid"]
+        cmd = command_of(pid) or _base(r["comm"])
+        cwd = cwd_of(r["session_pid"]) or "unknown"
+        cpu = "n/a" if r.get("cpu_avg") is None else f"{r['cpu_avg']}%"
+        facts = (f"session={cwd} "
+                 f"mem={r['mem_mb'] / 1024:.1f}GB({r['mem_src']}) cpu={cpu} "
+                 f"reason={r['reason']}")
+        # The log gets the (masked, shortened) command line. The hive message
+        # gets the program name only: a command line can hold text an agent
+        # fetched from outside, and the hive puts it in the team-lead's context.
+        desc = f"pid {pid} cmd={cmd!r} {facts}"
+        hive_desc = f"pid {pid} name={_base(r['comm'])} {facts}"
+        res = dict(r, command=cmd, session_cwd=cwd, desc=desc, hive_desc=hive_desc)
+
+        # Re-check right before the signal: the pid must still be the same
+        # process, still a candidate, and (for memory) still over the line.
+        rows = relist()
+        if rows is None:
+            log(f"AGENT-REAP could not stop {desc}: ps unreadable at the re-check")
+            results.append(dict(res, outcome="failed", why="ps unreadable at the re-check"))
+            continue
+        if _same_process(rows, me, protect, pid, r["start"], clock()) is None:
+            log(f"AGENT-REAP pid {pid} exited before the stop -- nothing done")
+            results.append(dict(res, outcome="gone"))
+            continue
+        if not r.get("by_cpu"):
+            mb = (footprints([pid]).get(pid) or (None,))[0]
+            if mb is not None and mb <= mem_limit_mb:
+                log(f"AGENT-REAP pid {pid} fell to {mb / 1024:.1f}GB by the "
+                    f"re-check -- not stopped")
+                results.append(dict(res, outcome="gone"))
+                continue
+
+        try:
+            kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            log(f"AGENT-REAP pid {pid} exited before the stop -- nothing done")
+            results.append(dict(res, outcome="gone"))
+            continue
+        except OSError as e:
+            log(f"AGENT-REAP could not stop {desc}: SIGTERM failed: {e}")
+            results.append(dict(res, outcome="failed", why=f"SIGTERM failed: {e}"))
+            continue
+        gone = wait_gone(pid, r["start"], grace_sec)
+        if gone:
+            log(f"AGENT-REAP stopped {desc} signal=SIGTERM")
+            results.append(dict(res, outcome="stopped", signal="SIGTERM"))
+            continue
+        if gone is None:
+            # No SIGKILL to a pid we cannot see: it may have been reused.
+            log(f"AGENT-REAP could not stop {desc}: SIGTERM sent, then ps "
+                f"unreadable, so it is unknown whether it exited")
+            results.append(dict(res, outcome="failed",
+                                why="SIGTERM sent; exit could not be confirmed"))
+            continue
+
+        # Still there after the grace period, and wait_gone's last look just
+        # matched its start time, so this pid is still the same process.
+        try:
+            kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            log(f"AGENT-REAP stopped {desc} signal=SIGTERM (late)")
+            results.append(dict(res, outcome="stopped", signal="SIGTERM"))
+            continue
+        except OSError as e:
+            log(f"AGENT-REAP could not stop {desc}: SIGKILL failed: {e}")
+            results.append(dict(res, outcome="failed", why=f"SIGKILL failed: {e}"))
+            continue
+        gone = wait_gone(pid, r["start"], kill_wait_sec)
+        if gone:
+            log(f"AGENT-REAP stopped {desc} signal=SIGKILL after "
+                f"{grace_sec}s of SIGTERM")
+            results.append(dict(res, outcome="stopped", signal="SIGKILL"))
+        else:
+            why = ("still running after SIGKILL" if gone is False
+                   else "SIGKILL sent; exit could not be confirmed")
+            log(f"AGENT-REAP could not stop {desc}: {why}")
+            results.append(dict(res, outcome="failed", why=why))
+    return results
+
+
+def reap_agent_runaways(prev_samples, now, me=None, protect=None, relist=None,
+                        footprints=None, dry_run=False, log=print, **kw):
+    """One pass: list, judge, stop. Returns a summary dict:
+
+      status    "checked" or "unreadable" (ps could not be read; nothing was
+                judged, and that is never "nothing found")
+      checked   how many candidates were judged
+      mem_src   "footprint", "rss" (footprint unreadable for all), or "mixed"
+      results   the outcomes from stop_agent_runaways (empty when none qualified)
+      samples   the CPU samples to keep for the next run
+
+    Threshold keywords (mem_limit_mb, cpu_pct, sustain_sec, grace_sec, ...)
+    pass through; the live test lowers them, production never does.
+    """
+    me = me or getpass.getuser()
+    protect = guard_lineage() if protect is None else protect
+    relist = relist or read_agent_table
+    footprints = footprints or read_footprints
+    rows = relist()
+    if rows is None:
+        log("AGENT-REAP ps unreadable -- state UNKNOWN, not treating as clean")
+        return {"status": "unreadable", "checked": 0, "mem_src": None,
+                "results": [], "samples": prev_samples or {}}
+    cands = agent_candidates(rows, me, protect)
+    mem = footprints([c["pid"] for c in cands])
+    srcs = {"footprint" if c["pid"] in mem else "rss" for c in cands}
+    mem_src = (srcs.pop() if len(srcs) == 1 else "mixed") if srcs else None
+    judge_kw = {k: kw[k] for k in ("mem_limit_mb", "cpu_pct", "sustain_sec",
+                                   "max_gap_sec") if k in kw}
+    runaways, samples = judge_agent_runaways(cands, mem, prev_samples, now, **judge_kw)
+    if dry_run:
+        for r in runaways:
+            log(f"AGENT-REAP would stop pid {r['pid']} {_base(r['comm'])} "
+                f"mem={r['mem_mb'] / 1024:.1f}GB({r['mem_src']}) reason={r['reason']}")
+        return {"status": "checked", "checked": len(cands), "mem_src": mem_src,
+                "results": [], "would": runaways, "samples": samples}
+    stop_kw = {k: kw[k] for k in ("kill", "sleep", "clock", "cwd_of", "command_of",
+                                  "mem_limit_mb", "grace_sec", "kill_wait_sec")
+               if k in kw}
+    results = stop_agent_runaways(runaways, me, protect, relist,
+                                  footprints=footprints, log=log, **stop_kw)
+    return {"status": "checked", "checked": len(cands), "mem_src": mem_src,
+            "results": results, "samples": samples}
+
+
+def agent_reap_text(summary):
+    """The short run-line text for one reap pass. Says which of the states
+    it was, every run, so a missing line means the reaper did not run."""
+    if summary is None:
+        return "agent procs NOT CHECKED (reaper raised)"
+    if summary["status"] == "unreadable":
+        return "agent procs UNREADABLE (ps failed; not checked)"
+    res = summary["results"]
+    count = {o: sum(1 for r in res if r["outcome"] == o)
+             for o in ("stopped", "failed", "gone")}
+    text = f"agent procs {summary['checked']} checked"
+    if summary.get("mem_src") in ("rss", "mixed"):
+        text += f" (memory by {summary['mem_src']}: footprint unreadable)"
+    if not res:
+        return text + ", none over"
+    parts = []
+    if count["stopped"]:
+        parts.append(f"stopped {count['stopped']}")
+    if count["failed"]:
+        parts.append(f"COULD NOT STOP {count['failed']}")
+    if count["gone"]:
+        parts.append(f"{count['gone']} exited or dropped before the stop")
+    return text + ", " + ", ".join(parts)
+
+
+def agent_reap_alert(summary, prev_failed, now):
+    """(title, message, failed_memory) for the hive, or (None, None, memory)
+    when there is nothing new to say. A stop is always news. A process that
+    could not be stopped is news once, then again every
+    AGENT_FAILED_RENOTIFY_SEC while it stands, so a stuck one does not wake
+    the team-lead every two minutes.
+
+    The memory is keyed by pid and holds the start time, matched within
+    AGENT_START_SLACK_SEC: start is now minus a whole-second etime, so it
+    moves by up to a second between runs. A pass that could not look (ps
+    unreadable, or the reaper raised) keeps the memory as it was."""
+    prev_failed = prev_failed if isinstance(prev_failed, dict) else {}
+    if summary is None or summary.get("status") != "checked":
+        return None, None, prev_failed
+    res = summary.get("results") or []
+    stopped = [r for r in res if r["outcome"] == "stopped"]
+    failed = [r for r in res if r["outcome"] == "failed"]
+    memory, fresh_failed = {}, []
+    for r in failed:
+        key, start = str(r["pid"]), r.get("start") or 0.0
+        prev = prev_failed.get(key)
+        held = (isinstance(prev, dict) and _is_num(prev.get("at"))
+                and _is_num(prev.get("start"))
+                and abs(prev["start"] - start) <= AGENT_START_SLACK_SEC
+                and now - prev["at"] < AGENT_FAILED_RENOTIFY_SEC)
+        if held:
+            memory[key] = prev
+        else:
+            memory[key] = {"start": start, "at": now}
+            fresh_failed.append(r)
+    if not stopped and not fresh_failed:
+        return None, None, memory
+    # hive_desc, never desc: no command line goes into another agent's context.
+    lines = [f"stopped ({r['signal']}) {r['hive_desc']}" for r in stopped]
+    lines += [f"COULD NOT STOP ({r['why']}) {r['hive_desc']}" for r in fresh_failed]
+    bits = []
+    if stopped:
+        bits.append(f"stopped {len(stopped)}")
+    if fresh_failed:
+        bits.append(f"could not stop {len(fresh_failed)}")
+    title = f"Runaway agent process: {', '.join(bits)}"
+    return title, " | ".join(lines), memory
+
+
 # Leftover headless Chrome profiles on disk (added 2026-12-10).
 #
 # Chrome in headless mode, launched with no --user-data-dir, makes a scoped_dir*
@@ -1488,7 +1999,7 @@ def hive_alert(title, message):
                           "text": f"[fleet-guard] {title}. {message}"[:1200]})
     out, rc = sh(f"curl -s -m 5 -X POST {HIVE_SEND} "
                  f"-H 'content-type: application/json' "
-                 f"-d {json.dumps(payload)}", timeout=10)
+                 f"-d {shlex.quote(payload)}", timeout=10)
     return "sent" if rc == 0 else "failed"
 
 
@@ -1630,6 +2141,12 @@ def main():
     if "--chrome-reap" in sys.argv:
         reap_orphaned_chromes(dry_run=False, log=print)
         return 0
+    if "--agent-list" in sys.argv:
+        # Memory only: a CPU verdict needs the CPU time from an earlier run,
+        # and this one-off pass reads none.
+        s = reap_agent_runaways({}, time.time(), dry_run=True, log=print)
+        print(f"AGENT-REAP {agent_reap_text(s)} (dry run; CPU not judged)")
+        return 0
 
     m = read_metrics()
     now = time.time()
@@ -1744,6 +2261,25 @@ def main():
                f"scripts/install_healthcheck.py")
         fired = True
 
+    # Every cycle too: stop a runaway agent-started process (see
+    # reap_agent_runaways). After the band alert, so a slow footprint read or
+    # a 10s SIGTERM grace cannot hold that alert up; before save_state, so
+    # the CPU samples it needs next run are kept. A raise here must not stop
+    # the run, and it is said in the run line, never read as "nothing found".
+    try:
+        agent = reap_agent_runaways(state.get("agent_cpu") or {}, time.time(),
+                                    log=lambda msg: print(f"[{stamp}] {msg}"))
+    except Exception as e:
+        print(f"[{stamp}] AGENT-REAP failed: {type(e).__name__}: {e}")
+        agent = None
+    print(f"[{stamp}] AGENT-REAP {agent_reap_text(agent)}")
+    agent_title, agent_msg, agent_failed = agent_reap_alert(
+        agent, state.get("agent_reap_failed"), now)
+    if agent_title:
+        delivery = hive_alert(agent_title, agent_msg)
+        print(f"[{stamp}] HIVE-ALERT agent-reap {delivery}")
+    sys.stdout.flush()
+
     snapshot = {
         "band": verdict["worst"],
         "bands": bands,
@@ -1755,6 +2291,11 @@ def main():
         "revived": revived,
         "checked_at": stamp,
         "notified_at": now if fired else last_notified,
+        # The last run's CPU times: kept even when ps was unreadable this
+        # run, so one bad read does not restart every "sustained" clock.
+        "agent_cpu": (agent or {}).get("samples") or state.get("agent_cpu") or {},
+        "agent_reap_failed": agent_failed,
+        "agent_reap": agent_reap_text(agent),
     }
     snapshot.update(verdict["memory"])
     save_state(snapshot)

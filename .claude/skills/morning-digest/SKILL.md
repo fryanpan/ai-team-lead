@@ -27,6 +27,19 @@ context and the last quota reading 50 hours old. The hole it leaves is a *missin
 and nothing alerts on an absence. A schedule on the row survives the respawn that kills a
 cron.
 
+## When today's goals change, tell the team in the same turn
+
+Bryan, 2026-12-04 by voice: *"when we update our daily goals, or edit them, or review them, if
+anything significant changes, you need to inform the team so that they're working on the right
+things."* That morning he rewrote one lead's goals in the Today section, and the lead kept working
+from an older list until it asked.
+
+- **After any significant change to the Today section** (his edit, his comment, a voice or chat ruling,
+  or your hit list), message each lead whose goal changed, in that turn.
+- **Send his words.** Quote the changed lines from the doc, then the order. Name anything on the lead's
+  known list that the change adds or removes.
+- **Skip wording-only edits.** A change to what a lead should work on, or in what order, is significant.
+
 ## Output shape
 
 **The output is today's hit list, written into this week's plan doc. There is no separate

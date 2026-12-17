@@ -600,6 +600,16 @@ def test_a_run_with_damaged_state_still_revives_reaps_alerts_and_saves(
         assert calls["alerts"] and calls["saved"]
         raise OSError("sweep broke")
 
+    def agent_reap(*a, **kw):
+        # Stubbed: the real one reads this machine's processes and can send
+        # signals. It runs after the band alert, so a slow stop cannot hold
+        # that alert up.
+        assert calls["alerts"] == ["CRITICAL — swap critical"]
+        calls["agent_reap"] = calls.get("agent_reap", 0) + 1
+        return {"status": "checked", "checked": 0, "mem_src": None,
+                "results": [], "samples": {}}
+    monkeypatch.setattr(guard, "reap_agent_runaways", agent_reap)
+
     monkeypatch.setattr(guard.sys, "argv", ["fleet_guard.py"])
     monkeypatch.setattr(guard, "read_metrics", lambda: m)
     monkeypatch.setattr(guard, "load_state", lambda: state)
@@ -615,7 +625,7 @@ def test_a_run_with_damaged_state_still_revives_reaps_alerts_and_saves(
     monkeypatch.setattr(guard, "save_state", calls["saved"].append)
     monkeypatch.setattr(guard, "record_history", lambda s: None)
     assert guard.main() == 0
-    assert (calls["loops"], calls["reap"]) == (1, 1)
+    assert (calls["loops"], calls["reap"], calls["agent_reap"]) == (1, 1, 1)
     assert calls["alerts"] == ["CRITICAL — swap critical"]
     out = capsys.readouterr().out
     assert out.count("state unreadable") == 1
@@ -696,6 +706,9 @@ def test_a_raise_the_state_check_did_not_foresee_still_finishes_the_run(
     monkeypatch.setattr(guard, "read_process_table", lambda: [])
     monkeypatch.setattr(guard, "loop_status", lambda: {"some-loop": "up"})
     monkeypatch.setattr(guard, "reap_orphaned_chromes", lambda **kw: ([], []))
+    monkeypatch.setattr(guard, "reap_agent_runaways", lambda *a, **kw: {
+        "status": "checked", "checked": 0, "mem_src": None, "results": [],
+        "samples": {}})
     monkeypatch.setattr(guard, "sweep_chrome_profiles", lambda **kw: None)
     monkeypatch.setattr(guard, "top_holders", lambda: "holders")
     monkeypatch.setattr(guard, "notify", lambda *a: True)

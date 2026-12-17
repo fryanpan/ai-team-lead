@@ -63,10 +63,9 @@ def comment(author, text, ts):
 
 
 class FakeSources:
-    def __init__(self, boards, threads=None, prs=None, linked=None, fail=(), suggestions=None):
+    def __init__(self, boards, threads=None, prs=None, linked=None, fail=()):
         self.boards, self._threads, self._prs = boards, threads or {}, prs or {}
         self._linked, self.fail = linked or {}, set(fail)
-        self._suggestions = suggestions or {}
         self.pr_calls, self.thread_calls = [], []
 
     def tasks(self, ws):
@@ -79,13 +78,6 @@ class FakeSources:
         if ("threads", tid) in self.fail:
             raise bc.SourceError(f"GET threads of {tid}: timed out")
         return self._threads.get(tid, [])
-
-    def suggestions(self, ws, doc):
-        """None when the doc is not on this board, as for the server's 404."""
-        v = self._suggestions.get((ws, doc), self._suggestions.get(doc))
-        if isinstance(v, Exception):
-            raise v
-        return v
 
     def thread(self, ws, doc, thid):
         return self._linked[thid]
@@ -562,9 +554,10 @@ def test_a_hyphenated_word_is_not_a_task_id():
 
 def test_an_item_whose_tell_me_more_the_agent_never_answered_is_not_held():
     it = item("r-openitem01")
-    it["infoRequests"] = [{"text": "What would the second option cost?", "by": "Owner", "ts": NOW - HOUR}]
+    it["infoRequests"] = [{"text": "What would the second option cost?", "by": "Owner", "ts": NOW - HOUR,
+                           "threadId": "th9"}]
     t = task("t-subj0001", reviews=[it], notes=[note("Waiting on r-openitem01.", NOW - 2 * HOUR)])
-    r = one([t], "t-subj0001")
+    r = one([t], "t-subj0001", threads={"t-subj0001": [{"id": "th9", "status": "open", "comments": [comment(PERSON, "Why?", NOW - 3 * HOUR)]}]})
     assert r["verdict"] == bc.FLAGGED
     assert r["held"] == []
     assert r["evidence"][0].startswith("open item r-openitem01: a person asked for more")
@@ -572,7 +565,7 @@ def test_an_item_whose_tell_me_more_the_agent_never_answered_is_not_held():
 
 def test_a_tell_me_more_answered_by_a_revision_leaves_the_item_held():
     it = item("r-openitem01")
-    it["infoRequests"] = [{"text": "What would it cost?", "by": "Owner", "ts": NOW - 3 * HOUR}]
+    it["infoRequests"] = [{"text": "What would it cost?", "by": "Owner", "ts": NOW - 3 * HOUR, "threadId": "th9"}]
     it["revisions"] = [{"at": NOW - 2 * HOUR, "by": "Builder", "headline": "old"}]
     t = task("t-subj0001", reviews=[it], notes=[note("Waiting on r-openitem01.", NOW - 4 * HOUR)])
     assert one([t], "t-subj0001")["verdict"] == bc.CLEARED
@@ -619,101 +612,78 @@ def test_a_branch_named_after_a_task_is_read_as_that_task():
     assert r["verdict"] == bc.CLEARED and r["unjudged"] == []
 
 
-# --- pending doc suggestions -------------------------------------------------------------
+# --- docs: never read (GET .../suggestions binds the doc on the server) -------------------
 
-def suggestion(author, ts=NOW - HOUR):
-    return {"sid": f"s-{ts}", "author": author, "kind": "replace", "snippet": "a -> b", "ts": ts}
+class NoDocReads(FakeSources):
+    """Any read of a doc fails the test: the server's suggestions route binds
+    the doc, which can write a stale copy over the file on disk."""
+    def suggestions(self, ws, doc):
+        raise AssertionError(f"read doc {doc}")
 
 
 SUGGESTING_NOTE = ("Review done on the ride write-up (d-ridedoc1). "
                    "Waiting for the owner on three suggestions.")
 
 
-def test_a_doc_the_claim_names_with_pending_suggestions_is_held():
+def test_a_doc_named_in_the_claim_sentence_is_could_not_judge_and_not_read():
+    t = task("t-subj0001", notes=[note("Waiting on the owner to accept the edits in d-ridedoc1.")])
+    results, _ = bc.run([WS], NoDocReads({WS: [t]}), NOW, {WS: []})
+    assert results[0]["verdict"] == bc.UNJUDGED
+    assert results[0]["unjudged"] == ["names a doc; pending suggestions not read (d-ridedoc1)"]
+
+
+def test_a_doc_named_outside_the_claim_sentence_is_could_not_judge_and_not_read():
     t = task("t-subj0001", "in-progress", notes=[note(SUGGESTING_NOTE)])
-    r = one([t], "t-subj0001", suggestions={"d-ridedoc1": [suggestion(AGENT)] * 3})
-    assert r["verdict"] == bc.CLEARED
-    assert r["held"] == ["doc d-ridedoc1 has 3 suggestions waiting for a person to accept or reject"]
+    results, _ = bc.run([WS], NoDocReads({WS: [t]}), NOW, {WS: []})
+    assert results[0]["verdict"] == bc.UNJUDGED
+    assert results[0]["unjudged"] == ["the statement names d-ridedoc1 outside the claim sentence; "
+                                      "whether it is the blocker is not guessed"]
 
 
-def test_a_linked_doc_with_pending_suggestions_is_held():
+def test_a_linked_doc_is_not_read():
     t = task("t-subj0001", links=[{"kind": "doc", "docId": "d-ridedoc1"}],
              notes=[note("Waiting on the owner's review.")])
-    r = one([t], "t-subj0001", suggestions={"d-ridedoc1": [suggestion(AGENT)]})
-    assert r["verdict"] == bc.CLEARED
-
-
-def test_a_named_doc_with_no_suggestions_from_an_agent_is_not_held():
-    t = task("t-subj0001", "in-progress", notes=[note(SUGGESTING_NOTE)])
-    r = one([t], "t-subj0001", suggestions={"d-ridedoc1": [suggestion(PERSON)]})
-    assert r["verdict"] == bc.FLAGGED
-
-
-def test_a_named_doc_whose_suggestions_cannot_be_read_is_could_not_judge():
-    t = task("t-subj0001", "in-progress", notes=[note(SUGGESTING_NOTE)])
-    r = one([t], "t-subj0001", suggestions={"d-ridedoc1": bc.SourceError("GET suggestions: HTTP 500")})
-    assert r["verdict"] == bc.UNJUDGED
-    assert r["unjudged"] == ["GET suggestions: HTTP 500"]
-
-
-def test_a_named_doc_on_no_board_read_is_could_not_judge():
-    t = task("t-subj0001", "in-progress", notes=[note(SUGGESTING_NOTE)])
-    r = one([t], "t-subj0001")
-    assert r["verdict"] == bc.UNJUDGED
-    assert r["unjudged"] == ["names doc d-ridedoc1, which is on no board read"]
-
-
-def test_a_named_doc_on_another_board_is_read_there():
-    t = task("t-subj0001", "in-progress", notes=[note(SUGGESTING_NOTE)])
-    src = FakeSources({WS: [t], "w-board002": []},
-                      suggestions={("w-board002", "d-ridedoc1"): [suggestion(AGENT)]})
-    results, _ = bc.run([WS, "w-board002"], src, NOW, {WS: []})
-    assert results[0]["verdict"] == bc.CLEARED
-
-
-def test_suggestions_are_read_from_the_doc_route(monkeypatch):
-    seen = []
-
-    def fake(url, timeout):
-        seen.append(url)
-        return _Resp(b'{"suggestions": [{"sid": "s-1"}]}')
-    monkeypatch.setattr(bc.urllib.request, "urlopen", fake)
-    assert bc.Sources("http://board.test").suggestions(WS, "d-ridedoc1") == [{"sid": "s-1"}]
-    assert seen == [f"http://board.test/workspaces/{WS}/docs/d-ridedoc1/suggestions"]
-
-
-def test_a_404_on_a_docs_suggestions_means_not_on_this_board(monkeypatch):
-    import urllib.error
-
-    def not_found(url, timeout):
-        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-    monkeypatch.setattr(bc.urllib.request, "urlopen", not_found)
-    assert bc.Sources("http://board.test").suggestions(WS, "d-ridedoc1") is None
+    results, _ = bc.run([WS], NoDocReads({WS: [t]}), NOW, {WS: []})
+    assert results[0]["verdict"] == bc.FLAGGED
+    assert not hasattr(bc.Sources, "suggestions")
 
 
 # --- review round 4 ----------------------------------------------------------------------
 
-def test_a_quoted_claim_that_spans_sentences_is_not_a_claim():
+UNPAIRED_NOTE = ("a quote mark in the claim sentence does not close in that sentence; "
+                 "whether the claim is quoted is not guessed")
+
+
+def test_a_quoted_claim_that_spans_sentences_is_could_not_judge():
     t = task("t-subj0001", notes=[note('He wrote "we are blocked on the vendor. Please hold." Shipped the fix.')])
-    assert one([t], "t-subj0001") is None
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.UNJUDGED and r["unjudged"] == [UNPAIRED_NOTE]
+
+
+def test_a_quote_mark_in_another_sentence_does_not_drop_the_claim():
+    t = task("t-subj0001", reviews=[item("r-openitem01")],
+             notes=[note('Printed the 6" proof. Blocked on r-openitem01 until he picks. See "notes".')])
+    r = one([t], "t-subj0001")
+    assert r is not None and r["verdict"] == bc.CLEARED
+    assert r["held"][0].startswith("open item r-openitem01")
 
 
 def test_restating_the_claim_does_not_answer_a_tell_me_more():
     it = item("r-openitem01")
-    it["infoRequests"] = [{"text": "Why this option?", "by": "Owner", "ts": NOW - 3 * HOUR}]
+    it["infoRequests"] = [{"text": "Why this option?", "by": "Owner", "ts": NOW - 3 * HOUR, "threadId": "th9"}]
     t = task("t-subj0001", reviews=[it], notes=[note("Waiting on r-openitem01.", NOW - HOUR)])
-    r = one([t], "t-subj0001")
+    r = one([t], "t-subj0001", threads={"t-subj0001": [{"id": "th9", "status": "open", "comments": [comment(PERSON, "Why?", NOW - 3 * HOUR)]}]})
     assert r["verdict"] == bc.FLAGGED
     assert r["evidence"][0].startswith("open item r-openitem01: a person asked for more")
 
 
 def test_revising_another_item_does_not_answer_a_tell_me_more():
     asked = item("r-openitem01")
-    asked["infoRequests"] = [{"text": "Why this option?", "by": "Owner", "ts": NOW - 3 * HOUR}]
+    asked["infoRequests"] = [{"text": "Why this option?", "by": "Owner", "ts": NOW - 3 * HOUR, "threadId": "th9"}]
     other = item("r-otheritm1")
     other["revisions"] = [{"at": NOW - HOUR, "by": "Builder", "headline": "old"}]
     t = task("t-subj0001", reviews=[asked, other], notes=[note("Waiting on r-openitem01.", NOW - 5 * HOUR)])
-    assert one([t], "t-subj0001")["verdict"] == bc.FLAGGED
+    assert one([t], "t-subj0001", threads={"t-subj0001": [{"id": "th9", "status": "open", "comments": [comment(PERSON, "Why?", NOW - 3 * HOUR)]}]})["verdict"] == bc.FLAGGED
 
 
 def _threaded_ask():
@@ -781,3 +751,32 @@ def test_a_quoted_passage_that_spans_sentences_names_no_blocker():
     t = task("t-subj0001", notes=[note('Waiting on the owner. He said "we are blocked on t-blkr0001. Odd." today.')])
     r = one([dep, t], "t-subj0001")
     assert not any("t-blkr0001 is done" in e for e in r["evidence"])
+    assert r["verdict"] == bc.UNJUDGED and r["unjudged"] == [UNPAIRED_NOTE]
+
+
+# --- review round 5 ----------------------------------------------------------------------
+
+def test_an_unthreaded_question_after_an_answered_threaded_one_is_not_pending():
+    # The server's latestThreadedQuestion: only a question with a thread counts.
+    it, reply = _threaded_ask()
+    it["infoRequests"].append({"text": "And the date?", "by": "Owner", "ts": NOW - HOUR})
+    t = task("t-subj0001", reviews=[it], notes=[note("Waiting on r-openitem01.", NOW - HOUR // 2)])
+    assert one([t], "t-subj0001", threads={"t-subj0001": [reply]})["verdict"] == bc.CLEARED
+
+
+def test_the_latest_threaded_question_is_taken_in_list_order():
+    it, reply = _threaded_ask()
+    # The answered question on th9 is listed last, so it is the latest,
+    # though an unanswered one on th8 has the later ts.
+    it["infoRequests"].insert(0, {"text": "Later?", "by": "Owner", "ts": NOW - HOUR, "threadId": "th8"})
+    t = task("t-subj0001", reviews=[it], notes=[note("Waiting on r-openitem01.", NOW - HOUR // 2)])
+    assert one([t], "t-subj0001", threads={"t-subj0001": [reply]})["verdict"] == bc.CLEARED
+
+
+def test_a_question_whose_thread_was_not_read_is_could_not_judge():
+    it, _ = _threaded_ask()
+    t = task("t-subj0001", reviews=[it], notes=[note("Waiting on r-openitem01.", NOW - HOUR)])
+    r = one([t], "t-subj0001", threads={"t-subj0001": []})
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["unjudged"] == ["item r-openitem01: the person's question is on thread th9, "
+                             "which is not among the threads read"]

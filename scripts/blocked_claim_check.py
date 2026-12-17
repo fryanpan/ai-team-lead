@@ -109,15 +109,36 @@ def strip_negations(text):
 SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
 
 
+QUOTE_MARK = re.compile("[\"\u201c\u201d]")
+
+
+def _claiming(text):
+    """The sentences that make the claim, with the quotes that close inside
+    each sentence removed. A quote is only stripped within its sentence: a
+    stray mark (6" proof) must not pair with one in a later sentence and
+    delete the claim between them."""
+    out = []
+    for sentence in SENTENCE.split(text or ""):
+        unquoted = QUOTED.sub(" ", sentence)
+        if CLAIM.search(strip_negations(unquoted)):
+            out.append(unquoted)
+    return out
+
+
 def claim_sentences(text):
     """The sentences of a statement that make the claim.
 
     A blocker is named in the sentence that claims the block. Other sentences
     mention finished work ("PR #16 merged"), which is not the blocker.
     """
-    # Quotes go first: a quoted passage can span a sentence break.
-    return " ".join(s for s in SENTENCE.split(QUOTED.sub(" ", text or ""))
-                    if CLAIM.search(strip_negations(s)))
+    return " ".join(_claiming(text))
+
+
+def quote_unpaired(text):
+    """Whether a claim sentence keeps a quote mark that does not close in it.
+    The claim may be inside a quote that spans sentences, or the mark may be
+    an inch mark; which one is not guessed."""
+    return any(QUOTE_MARK.search(s) for s in _claiming(text))
 
 
 # Triage means nobody has agreed the row is work yet, and a row parked there
@@ -139,10 +160,8 @@ def reaches_person(dep, index, now, depth=0):
 def is_claim(text, status):
     """Whether any one sentence makes the claim. Per sentence, so the patterns
     anchored at ^ match a claim that opens a later sentence."""
-    # Quotes go first: a quoted passage can span a sentence break.
-    for sentence in SENTENCE.split(QUOTED.sub(" ", text or "")):
-        t = strip_negations(sentence)
-        if CLAIM.search(t) and (status != "in-progress" or SELF_CLAIM.search(t)):
+    for sentence in _claiming(text):
+        if status != "in-progress" or SELF_CLAIM.search(strip_negations(sentence)):
             return True
     return False
 
@@ -231,20 +250,6 @@ class Sources:
             raise SourceError(f"threads of {task_id}: no threads list in the answer")
         return d["threads"]
 
-    def suggestions(self, ws, doc_id):
-        """The doc's pending suggested edits, or None when the board has no such doc.
-
-        An accepted or rejected suggestion is gone from the list.
-        """
-        # None on a 404: the doc is not on this board, and may be on another.
-        doc = urllib.parse.quote(doc_id, safe="")
-        d = self._get(f"/workspaces/{ws}/docs/{doc}/suggestions", missing_ok=True)
-        if d is None:
-            return None
-        if not isinstance(d, dict) or not isinstance(d.get("suggestions"), list):
-            raise SourceError(f"suggestions of {doc_id}: no suggestions list in the answer")
-        return d["suggestions"]
-
     def thread(self, ws, doc_id, thread_id):
         doc = urllib.parse.quote(doc_id, safe="")
         d = self._get(f"/workspaces/{ws}/docs/{doc}/threads/{urllib.parse.quote(thread_id, safe='')}")
@@ -319,29 +324,33 @@ def item_times(item):
 
 def pending_question(item):
     """The person's latest "tell me more" on this item, unless a revision of
-    this item answers it (the server's reviewItemState: a revision on the
-    question's thread, or any revision after it). Nothing on another item and
-    no restated claim counts as an answer."""
-    reqs = [q for q in item.get("infoRequests") or [] if isinstance(q, dict)]
+    this item answers it. Mirrors the server's reviewItemState: the question
+    is the last one in the list that has a thread (latestThreadedQuestion),
+    and a revision on that thread, or any revision after it, answers it.
+    Nothing on another item and no restated claim counts as an answer."""
+    reqs = [q for q in item.get("infoRequests") or [] if isinstance(q, dict) and q.get("threadId")]
     if not reqs:
         return None
-    q = max(reqs, key=ts_of)
+    q = reqs[-1]
     revs = [rv for rv in item.get("revisions") or [] if isinstance(rv, dict)]
     rev = revs[-1] if revs else None
-    if rev and ((q.get("threadId") and rev.get("threadId") == q.get("threadId"))
+    if rev and (rev.get("threadId") == q.get("threadId")
                 or (rev.get("at") or 0) > ts_of(q)):
         return None
     return q
 
 
 def replied_on_thread(q, threads):
-    """Whether an agent commented on the question's own thread after it."""
+    """Whether an agent commented on the question's own thread after it, or
+    None when that thread is not among `threads`."""
+    found = None
     for th in threads or []:
         if th.get("id") == q.get("threadId"):
+            found = False
             if any(not is_person_author(c.get("author")) and ts_of(c) > ts_of(q)
                    for c in th.get("comments") or []):
                 return True
-    return False
+    return found
 
 
 def thread_open(th):
@@ -468,6 +477,14 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     missing_after = [a for a in after if a not in index.task]
     open_after = [a for a in after if a in index.task and is_open_task(index.task[a])]
     claim = find_claim(task, threads, now)
+    if claim and claim[0] == "statement" and quote_unpaired(claim[3]):
+        res["claims"].append(f"statement ({claim[2]}, {fmt_ts(claim[1])}): "
+                             f"{' '.join(claim[3].split())[:240]}")
+        res["unjudged"].append("a quote mark in the claim sentence does not close in that "
+                               "sentence; whether the claim is quoted is not guessed")
+        res["verdict"] = UNJUDGED
+        res["weak_beside_held"] = []
+        return res
     # An edge onto agent work, with nothing said, is a plan's order: the board
     # draws the row blocked, but nobody claimed a person holds it up. An edge
     # onto a task no board shows could be either, so it is judged.
@@ -512,7 +529,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     outside = []
     if claim and claim[0] != "declared wait":
         mine = {task["id"], *after, *(r.get("id") for r in own if isinstance(r, dict))}
-        for rx in (TASK_ID, REVIEW_ID):
+        for rx in (TASK_ID, REVIEW_ID, DOC_ID):
             for other in ids(rx, whole):
                 if other not in mine and other not in ids(rx):
                     outside.append(f"the statement names {other} outside the claim sentence; "
@@ -534,14 +551,20 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     def hold_item(item, label, owner):
         """Count an open item as held, unless a person's question on it is unanswered."""
         q = pending_question(item)
-        if q and q.get("threadId"):
+        if q:
             try:
-                if replied_on_thread(q, threads_of(owner)):
-                    q = None
+                replied = replied_on_thread(q, threads_of(owner))
             except SourceError as e:
                 unjudged.append(str(e))
                 check_item_parts(item, strong.append)
                 return
+            if replied is None:
+                unjudged.append(f"item {item['id']}: the person's question is on thread "
+                                f"{q.get('threadId')}, which is not among the threads read")
+                check_item_parts(item, strong.append)
+                return
+            if replied:
+                q = None
         if q:
             strong.append(f"open item {item['id']}: a person asked for more {fmt_ts(q.get('ts'))} "
                           f"(\"{str(q.get('text') or '')[:60]}\") and the agent has not answered since")
@@ -643,34 +666,12 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         strong.append(f"a person commented last on an open thread ({fmt_ts(pc.get('ts'))}: "
                       f"\"{str(pc.get('text') or '')[:80]}\") and no agent statement followed")
 
-    # 5. Docs the claiming statement names, or the task links: a suggested
-    #    edit an agent made waits on a person to accept or reject it. The doc
-    #    is read from the whole statement, since a note often names its doc in
-    #    one sentence and says what waits in another.
-    docs = DOC_ID.findall(whole) + [ln.get("docId") for ln in task.get("links") or []
-                                    if ln.get("kind") == "doc" and ln.get("docId")]
-    for doc in dict.fromkeys(docs):
-        # A task often names a doc that lives on a shared board, so the
-        # task's own board is tried first, then every other board read.
-        sugs, failed = None, False
-        for board in [ws] + [b for b in index.boards if b != ws]:
-            try:
-                sugs = sources.suggestions(board, doc)
-            except SourceError as e:
-                unjudged.append(str(e))
-                failed = True
-                break
-            if sugs is not None:
-                break
-        if failed:
-            continue
-        if sugs is None:
-            unjudged.append(f"names doc {doc}, which is on no board read")
-            continue
-        n = sum(1 for x in sugs if isinstance(x, dict) and not is_person_author(x.get("author")))
-        if n:
-            held.append(f"doc {doc} has {n} suggestion{'s' if n != 1 else ''} "
-                        "waiting for a person to accept or reject")
+    # 5. Docs the claim names. A suggested edit an agent made waits on a
+    #    person, but the server's suggestions route binds the doc, and a bind
+    #    can write a stale copy over the file on disk. So no doc is read, and
+    #    a named doc is not judged. Linked docs are not read either.
+    for doc in ids(DOC_ID):
+        unjudged.append(f"names a doc; pending suggestions not read ({doc})")
 
     # 6. Nothing a person holds.
     if not held and not strong and not weak and not unjudged and not outside:

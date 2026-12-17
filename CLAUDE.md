@@ -21,6 +21,7 @@ Cross-project team-lead and management toolkit. Two roles: **Team Lead** handles
 ## The rules that fire
 
 - **Before reading from a project**, `git -C <path> pull --ff-only`. If it fails, investigate before reading.
+- **Read a peer's transcript by its tail only:** `tail -c 30000000 <file> > <scratch file>`, then parse that file. A long-lived peer's `.jsonl` reaches several GB, and `open(path).read()` on one set off critical swap alerts on 2026-11-20 and again on 2026-12-13, though `learnings.md` already held the fix.
 - **A registry entry with no `repo` field is a plain local folder, not a git repo.** Run no git commands at all against it — no pull, no status, no PR flow. Read and edit directly.
 - **Never edit files in other project repos.** Propose via `gh pr create --repo <repo>`, or delegate to the owning agent. The GitHub MCP is unreliable for private and new repos — use `gh`.
 - **Always read from the main worktree** at `~/dev/{project}`. Feature-branch worktrees may hold in-progress work.

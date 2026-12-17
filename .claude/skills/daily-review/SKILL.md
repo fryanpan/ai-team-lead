@@ -173,6 +173,18 @@ A daily review is edited all day as corrections land. **The failure is never a b
 - **If a bullet is already over the ceiling, restructure instead of editing**: `create_anchor` on the section HEADING, `insert_blocks_at_anchor` the full replacement list, then delete the old blocks. Anchoring on a list item makes the inserted bullets CHILDREN of that item, and deleting the parent then destroys them — cost several wasted rounds on 2026-08-18.
 - **Verify by measuring, before you declare it fixed**: `awk 'length($0)>300 {print length($0)}' .claude/reviews/YYYY-MM-DD.md` should print nothing.
 
+## When a review changes today's goals, tell the team in the same turn
+
+Bryan, 2026-12-04 by voice: *"when we update our daily goals, or edit them, or review them, if
+anything significant changes, you need to inform the team so that they're working on the right
+things"*, then *"Please update your skills for daily task review to do that."*
+
+- **After a review, or any edit to today's goals, that changes what a lead works on or in what
+  order**, message each affected lead in that turn.
+- **Quote his changed lines from the doc**, give the order, and name what the change adds to or
+  removes from the lead's current list.
+- **Skip wording-only edits.** The morning-digest skill carries the same rule for the hit list.
+
 ## What to avoid
 
 - **Don't write "blocked on" / "waiting on" / "holding" without checking the peer's transcript.** The tmux pane is a render, not state — it cannot show what a session received. Grep `~/.claude/projects/<encoded-cwd>/*.jsonl` for its last processed turn; if that turn is newer than the supposed blocker, the session was never blocked. Text on the `❯` line is inert, not a pending message. This skill is where a fabricated five-day fleet blocker got escalated three days running (2026-08-03); see the killer item in `CLAUDE.md`.

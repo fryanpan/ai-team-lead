@@ -134,12 +134,13 @@ def reaches_person(dep, index, now, depth=0):
 
 
 def is_claim(text, status):
-    t = strip_negations(text)
-    if not CLAIM.search(t):
-        return False
-    if status == "in-progress":
-        return bool(SELF_CLAIM.search(t))
-    return True
+    """Whether any one sentence makes the claim. Per sentence, so the patterns
+    anchored at ^ match a claim that opens a later sentence."""
+    for sentence in SENTENCE.split(text or ""):
+        t = strip_negations(sentence)
+        if CLAIM.search(t) and (status != "in-progress" or SELF_CLAIM.search(t)):
+            return True
+    return False
 
 
 # --- registry ------------------------------------------------------------------
@@ -291,6 +292,25 @@ def is_person_author(author):
     return bool(kind)
 
 
+def item_times(item):
+    """When an agent filed or revised a review item: both are its replies."""
+    out = [item.get("createdAt") or 0]
+    out += [(rv.get("at") or 0) for rv in item.get("revisions") or [] if isinstance(rv, dict)]
+    return out
+
+
+def unanswered_info(item, agent_ts):
+    """The person's latest "tell me more" on an item, if nothing since answers it.
+
+    The agent answers by revising the item or by a later statement on its task.
+    """
+    reqs = [q for q in item.get("infoRequests") or [] if isinstance(q, dict)]
+    if not reqs:
+        return None
+    latest = max(reqs, key=ts_of)
+    return latest if ts_of(latest) > max(item_times(item) + [agent_ts]) else None
+
+
 def thread_open(th):
     return th.get("status") in (None, "open")
 
@@ -432,9 +452,45 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         # sentence that makes the claim.
         text = whole if kind == "declared wait" else claim_sentences(whole)
 
-    def ids(rx):
+    def known(found):
+        # A branch or worktree is often named after its task ("t-…-base"):
+        # read it as the longest leading part that is a task on a board.
+        if found.startswith("t-"):
+            cand = found
+            while cand not in index.task and "-" in cand[2:]:
+                cand = cand.rsplit("-", 1)[0]
+            if cand in index.task:
+                return cand
+        return found
+
+    def ids(rx, words=None):
         # The claim sentences only: an id elsewhere in the note is other work.
-        return rx.findall(text)
+        return list(dict.fromkeys(known(f) for f in rx.findall(text if words is None else words)))
+
+    # An id named in another sentence of the claiming statement may be the
+    # blocker or may be other work. Neither is guessed.
+    if claim and claim[0] != "declared wait":
+        for rx in (TASK_ID, REVIEW_ID):
+            for other in ids(rx, whole):
+                if other != task["id"] and other not in ids(rx):
+                    unjudged.append(f"the statement names {other} outside the claim sentence; "
+                                    "whether it is the blocker is not guessed")
+
+    # Not filtered: an item in a shape this script does not expect fails the
+    # row loudly (could-not-judge) rather than dropping out unseen.
+    own = task.get("reviews") or []
+    st_own = statements(task, threads)
+    agent_ts = max([st_own[-1][0] if st_own else 0] + [t for r in own for t in item_times(r)])
+
+    def hold_item(item, label, agent_last):
+        """Count an open item as held, unless a person's question on it is unanswered."""
+        q = unanswered_info(item, agent_last)
+        if q:
+            strong.append(f"open item {item['id']}: a person asked for more {fmt_ts(q.get('ts'))} "
+                          f"(\"{str(q.get('text') or '')[:60]}\") and the agent has not answered since")
+        else:
+            held.append(label)
+        check_item_parts(item, strong.append)
 
     # 1. Blocking tasks: `after` edges and task ids the claim names.
     for tid in dict.fromkeys(open_after + ids(TASK_ID)):
@@ -452,9 +508,10 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
             dep_items = [r for r in dep.get("reviews") or [] if review_open(r)]
             dep_wait = dep.get("externalWait")
             if dep_items:
-                held.append(f"task {tid} is agent work waiting on open item {dep_items[-1]['id']}")
+                st_dep = statements(dep, None)
+                dep_ts = st_dep[-1][0] if st_dep else 0
                 for r in dep_items:
-                    check_item_parts(r, strong.append)
+                    hold_item(r, f"task {tid} is agent work waiting on open item {r['id']}", dep_ts)
             elif reaches_person(dep, index, now):
                 held.append(f"task {tid} is agent work behind a task a person holds")
             elif dep_wait and (dep_wait.get("until") or 0) > now:
@@ -480,15 +537,14 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
             strong.append(f"named item {rid} was answered {fmt_ts(ans.get('ts'))} by "
                           f"{ans.get('by', '?')} (\"{str(ans.get('text', ''))[:60]}\"), {when} the claim")
         else:
-            held.append(f"open item {rid}: {(item.get('review') or {}).get('headline', '')[:80]}")
-            check_item_parts(item, strong.append)
-    own = task.get("reviews") or []
+            st_hit = statements(hit[1], threads if hit[1] is task else None)
+            hold_item(item, f"open item {rid}: {(item.get('review') or {}).get('headline', '')[:80]}",
+                      max(agent_ts if hit[1] is task else 0, st_hit[-1][0] if st_hit else 0))
     own_open = [r for r in own if review_open(r)]
-    if not named_items and own_open:
-        held.append(f"task's own open item {own_open[-1]['id']}: "
-                    f"{(own_open[-1].get('review') or {}).get('headline', '')[:80]}")
+    if not named_items:
         for r in own_open:
-            check_item_parts(r, strong.append)
+            hold_item(r, f"task's own open item {r['id']}: "
+                         f"{(r.get('review') or {}).get('headline', '')[:80]}", agent_ts)
 
     # 3. Pull requests the claim names (claim sentences only: a PR mentioned
     #    elsewhere in a note is usually finished work, not the blocker).
@@ -527,7 +583,8 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
                         "awaiting a person (a thread, not a review item)")
     pc = last_person_comment(list(threads or []) + linked)
     st = statements(task, list(threads or []) + linked)
-    last_agent = st[-1][0] if st else 0
+    # Filing or revising a review item is the agent's reply too.
+    last_agent = max([st[-1][0] if st else 0] + [t for r in own for t in item_times(r)])
     if pc and ts_of(pc) > max(last_agent, claim_ts):
         strong.append(f"a person commented last on an open thread ({fmt_ts(pc.get('ts'))}: "
                       f"\"{str(pc.get('text') or '')[:80]}\") and no agent statement followed")

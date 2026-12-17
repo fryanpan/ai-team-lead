@@ -530,7 +530,8 @@ def test_ids_named_outside_the_claim_sentence_are_not_the_blocker():
     dep = task("t-blkr0001", "done")
     t = task("t-subj0001", reviews=[item("r-openitem01")],
              notes=[note("Finished t-blkr0001. Still blocked on the owner.")])
-    assert one([dep, t], "t-subj0001")["verdict"] == bc.CLEARED
+    r = one([dep, t], "t-subj0001")
+    assert not any("t-blkr0001 is done" in e for e in r["evidence"])
 
 
 def test_a_task_assigned_to_human_is_held_by_a_person():
@@ -545,4 +546,65 @@ def test_a_hyphenated_word_is_not_a_task_id():
     t = task("t-subj0001", reviews=[item("r-openitem01")],
              notes=[note("Blocked on the t-shirt-art mockup in r-openitem01.")])
     r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.CLEARED and r["unjudged"] == []
+
+
+# --- review round 2 ----------------------------------------------------------------------
+
+def test_an_item_whose_tell_me_more_the_agent_never_answered_is_not_held():
+    it = item("r-openitem01")
+    it["infoRequests"] = [{"text": "What would the second option cost?", "by": "Owner", "ts": NOW - HOUR}]
+    t = task("t-subj0001", reviews=[it], notes=[note("Waiting on r-openitem01.", NOW - 2 * HOUR)])
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.FLAGGED
+    assert r["held"] == []
+    assert r["evidence"][0].startswith("open item r-openitem01: a person asked for more")
+
+
+def test_a_tell_me_more_answered_by_a_revision_leaves_the_item_held():
+    it = item("r-openitem01")
+    it["infoRequests"] = [{"text": "What would it cost?", "by": "Owner", "ts": NOW - 3 * HOUR}]
+    it["revisions"] = [{"at": NOW - 2 * HOUR, "by": "Builder", "headline": "old"}]
+    t = task("t-subj0001", reviews=[it], notes=[note("Waiting on r-openitem01.", NOW - 4 * HOUR)])
+    assert one([t], "t-subj0001")["verdict"] == bc.CLEARED
+    # On another task's item, the revision is the only reply there is.
+    holder = task("t-hold0001", reviews=[copy.deepcopy(it)])
+    t2 = task("t-subj0002", notes=[note("Waiting on t-hold0001.", NOW - 4 * HOUR)])
+    assert one([holder, t2], "t-subj0002")["verdict"] == bc.CLEARED
+
+
+def test_filing_or_revising_an_item_is_an_agent_reply_to_a_person_comment():
+    filed = item("r-openitem01")
+    filed["createdAt"] = NOW - 3 * HOUR + 300_000
+    t = task("t-subj0001", reviews=[filed], notes=[note("Waiting on r-openitem01.", NOW - 5 * HOUR)])
+    threads = {"t-subj0001": [{"id": "th1", "status": "open", "comments": [
+        comment(PERSON, "Which option do you suggest?", NOW - 3 * HOUR)]}]}
+    assert one([t], "t-subj0001", threads=threads)["verdict"] == bc.CLEARED
+    revised = item("r-openitem01")
+    revised["revisions"] = [{"at": NOW - 3 * HOUR + 300_000, "by": "Builder", "headline": "old"}]
+    t2 = task("t-subj0001", reviews=[revised], notes=[note("Waiting on r-openitem01.", NOW - 5 * HOUR)])
+    assert one([t2], "t-subj0001", threads=threads)["verdict"] == bc.CLEARED
+
+
+@pytest.mark.parametrize("status,text", [
+    ("todo", "Built the parser.\nBlocked: needs the key from the owner."),
+    ("in-progress", "PR #4 merged. Waiting on the owner's key.")])
+def test_a_claim_that_opens_a_later_sentence_is_read(status, text):
+    t = task("t-subj0001", status, notes=[note(text)])
+    r = one([t], "t-subj0001", prs={("owner/repo", 4): {"state": "MERGED", "mergedAt": "x"}})
+    assert r is not None and r["verdict"] == bc.FLAGGED
+
+
+def test_an_id_named_after_the_claim_sentence_is_could_not_judge():
+    t = task("t-subj0001", notes=[note("Blocked on his decision. See r-elsewh001 for the options.")])
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["unjudged"] == ["the statement names r-elsewh001 outside the claim sentence; "
+                             "whether it is the blocker is not guessed"]
+
+
+def test_a_branch_named_after_a_task_is_read_as_that_task():
+    t = task("t-subj01", reviews=[item("r-openitem01")],
+             notes=[note("Pushed branch t-subj01-b. Blocked on r-openitem01.")])
+    r = one([t], "t-subj01")
     assert r["verdict"] == bc.CLEARED and r["unjudged"] == []

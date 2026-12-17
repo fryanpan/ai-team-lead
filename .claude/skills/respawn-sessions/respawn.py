@@ -323,6 +323,22 @@ TRUST_DIALOG_PATTERNS = [
     "Is this a project you created or one you trust",
     "Yes, I trust this folder",
 ]
+
+# The account-mismatch dialog, shown when a resumed session was started under a
+# different login than the current one. Its DEFAULT is "Exit Claude Code", so a
+# bare Enter kills the session. Found 2026-12-17: after an account switch, ten
+# resumed peers sat at this dialog for three hours because nothing answered it.
+# Answer it by selecting "Continue, and don't ask again ...", then "Continue" on
+# the confirm screen, whose default is "Go Back". Each Enter is sent only after
+# the highlighted line is read back and matches.
+ACCOUNT_DIALOG_PATTERNS = [
+    "This session belongs to another account",
+]
+ACCOUNT_CHOICE = "Continue, and don't ask again"
+ACCOUNT_FIRST_MARKER = "Exit Claude Code"
+ACCOUNT_CONFIRM_MARKER = "Go Back"
+ACCOUNT_CONFIRM_CHOICE = "Continue"
+KEY_SETTLE_SEC = 0.3
 DIALOG_POLL_INTERVAL_SEC = 3.0
 DIALOG_POLL_MAX_ITER = 25  # ~75s of polling — zsh -ic boot is slower than direct binary, dialogs can take 30-50s to appear
 
@@ -1304,6 +1320,102 @@ def tmux_send_enter(session: str) -> bool:
     return tmux_send_keys(session, "Enter")
 
 
+def _option_text(line: str) -> str:
+    """An option line without cursor, indent or a leading "N." number."""
+    t = line.strip().lstrip("\u276f").strip()
+    return re.sub(r"^\d+\.\s+", "", t)
+
+
+def highlighted_line(pane: str) -> str:
+    """The text of the selected option (the line led by the cursor), or ''."""
+    for line in reversed(dialog_region(pane).splitlines()):
+        if line.strip().startswith("\u276f"):
+            return _option_text(line)
+    return ""
+
+
+KEY_WAIT_MAX_SEC = 3.0
+
+
+def _press_and_wait(session: str, key: str, before: str) -> bool:
+    """Send `key`, then poll until the highlight differs from `before`.
+    False if the key failed or the highlight never changed (stale or at the
+    end of the list)."""
+    if not tmux_send_keys(session, key):
+        return False
+    waited = 0.0
+    while waited <= KEY_WAIT_MAX_SEC:
+        time.sleep(KEY_SETTLE_SEC)
+        waited += KEY_SETTLE_SEC
+        if highlighted_line(tmux_capture_pane(session)) != before:
+            return True
+    return False
+
+
+def select_and_confirm(session: str, target: str, key: str,
+                       max_presses: int = 5) -> bool:
+    """Move the selection with `key` until the highlighted line starts with
+    `target`, then press Enter. Enter is sent only when two consecutive reads
+    of the highlight both match. Returns True if Enter was sent."""
+    for _ in range(max_presses + 1):
+        cur = highlighted_line(tmux_capture_pane(session))
+        if cur.startswith(target):
+            time.sleep(KEY_SETTLE_SEC)
+            again = highlighted_line(tmux_capture_pane(session))
+            if again.startswith(target):
+                return tmux_send_enter(session)
+            continue
+        if not _press_and_wait(session, key, cur):
+            return False
+    return False
+
+
+def account_screen(region: str) -> Optional[str]:
+    """"confirm", "first" or None, told apart by the options shown (the first
+    screen's header can still be in view on the confirm screen)."""
+    options = [_option_text(l) for l in region.splitlines()]
+    if ACCOUNT_CONFIRM_MARKER in options and ACCOUNT_CONFIRM_CHOICE in options:
+        return "confirm"
+    if ACCOUNT_FIRST_MARKER in options and any(
+            p in region for p in ACCOUNT_DIALOG_PATTERNS):
+        return "first"
+    return None
+
+
+def handle_account_dialog(session: str, region: str,
+                          state: Dict[str, str]) -> Optional[bool]:
+    """Answer the account-mismatch dialog or its confirm screen.
+
+    `state` maps session -> the last account screen this poll answered. A
+    screen still drawn after we answered it gets no key, since a second Enter
+    would land on whatever prompt follows. The confirm screen is answered only
+    after this session's first screen was. Returns None when the pane is not
+    ours to handle, else whether Enter was sent."""
+    kind = account_screen(region)
+    if kind is None:
+        state.pop(session, None)  # screen changed
+        return None
+    done = state.get(session)
+    if kind == "first":
+        if done == "first":
+            return False  # still drawn; wait for the redraw
+        if done is not None:
+            return None
+        sent = select_and_confirm(session, ACCOUNT_CHOICE, "Down")
+        if sent:
+            state[session] = "first"
+        return sent
+    # confirm screen
+    if done == "first":
+        sent = select_and_confirm(session, ACCOUNT_CONFIRM_CHOICE, "Up")
+        if sent:
+            state[session] = "confirm"
+        return sent
+    if done == "confirm":
+        return False  # still drawn
+    return None  # not a screen this session reached through us
+
+
 def auto_accept_dialogs_tmux(session_names: List[str],
                              no_compact: bool = False) -> Dict[str, int]:
     """Poll each tmux session for known startup dialogs and dismiss them.
@@ -1321,6 +1433,7 @@ def auto_accept_dialogs_tmux(session_names: List[str],
     Returns {session: enters_sent}."""
     sent: Dict[str, int] = {s: 0 for s in session_names}
     pending = set(session_names)
+    acct_state: Dict[str, str] = {}
     for _ in range(DIALOG_POLL_MAX_ITER):
         if not pending:
             break
@@ -1341,9 +1454,18 @@ def auto_accept_dialogs_tmux(session_names: List[str],
             # Same root error as the fleet's killer item: a pane is a render,
             # not state. Scrollback is history, not a live dialog.
             if session_is_live(content):
+                acct_state.pop(s, None)
                 continue  # drop from pending permanently
-            if any(p in dialog_region(content) for p in DIALOG_PATTERNS):
-                region = dialog_region(content)
+            region = dialog_region(content)
+            # Checked before the bare-Enter branch: this dialog defaults to
+            # "Exit Claude Code" and its confirm screen to "Go Back".
+            acct = handle_account_dialog(s, region, acct_state)
+            if acct is not None:
+                if acct:
+                    sent[s] += 1
+                still_pending.add(s)  # confirm screen follows
+                continue
+            if any(p in region for p in DIALOG_PATTERNS):
                 is_resume = any(p in region for p in RESUME_DIALOG_PATTERNS)
                 is_trust = any(p in region for p in TRUST_DIALOG_PATTERNS)
                 ok = (tmux_send_keys(s, "Down", "Enter")

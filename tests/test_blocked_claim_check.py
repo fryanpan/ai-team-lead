@@ -540,6 +540,7 @@ def test_ids_named_outside_the_claim_sentence_are_not_the_blocker():
              notes=[note("Finished t-blkr0001. Still blocked on the owner.")])
     r = one([dep, t], "t-subj0001")
     assert not any("t-blkr0001 is done" in e for e in r["evidence"])
+    assert r["verdict"] == bc.UNJUDGED
 
 
 def test_a_task_assigned_to_human_is_held_by_a_person():
@@ -688,3 +689,95 @@ def test_a_404_on_a_docs_suggestions_means_not_on_this_board(monkeypatch):
         raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
     monkeypatch.setattr(bc.urllib.request, "urlopen", not_found)
     assert bc.Sources("http://board.test").suggestions(WS, "d-ridedoc1") is None
+
+
+# --- review round 4 ----------------------------------------------------------------------
+
+def test_a_quoted_claim_that_spans_sentences_is_not_a_claim():
+    t = task("t-subj0001", notes=[note('He wrote "we are blocked on the vendor. Please hold." Shipped the fix.')])
+    assert one([t], "t-subj0001") is None
+
+
+def test_restating_the_claim_does_not_answer_a_tell_me_more():
+    it = item("r-openitem01")
+    it["infoRequests"] = [{"text": "Why this option?", "by": "Owner", "ts": NOW - 3 * HOUR}]
+    t = task("t-subj0001", reviews=[it], notes=[note("Waiting on r-openitem01.", NOW - HOUR)])
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.FLAGGED
+    assert r["evidence"][0].startswith("open item r-openitem01: a person asked for more")
+
+
+def test_revising_another_item_does_not_answer_a_tell_me_more():
+    asked = item("r-openitem01")
+    asked["infoRequests"] = [{"text": "Why this option?", "by": "Owner", "ts": NOW - 3 * HOUR}]
+    other = item("r-otheritm1")
+    other["revisions"] = [{"at": NOW - HOUR, "by": "Builder", "headline": "old"}]
+    t = task("t-subj0001", reviews=[asked, other], notes=[note("Waiting on r-openitem01.", NOW - 5 * HOUR)])
+    assert one([t], "t-subj0001")["verdict"] == bc.FLAGGED
+
+
+def _threaded_ask():
+    it = item("r-openitem01")
+    it["infoRequests"] = [{"text": "Why this option?", "by": "Owner", "ts": NOW - 3 * HOUR, "threadId": "th9"}]
+    reply = {"id": "th9", "status": "open", "comments": [
+        comment(PERSON, "Why this option?", NOW - 3 * HOUR), comment(AGENT, "Because it is cheaper.", NOW - 2 * HOUR)]}
+    return it, reply
+
+
+def test_an_agent_reply_on_the_items_own_thread_answers_a_tell_me_more():
+    it, reply = _threaded_ask()
+    t = task("t-subj0001", reviews=[it], notes=[note("Waiting on r-openitem01.", NOW - HOUR)])
+    assert one([t], "t-subj0001", threads={"t-subj0001": [reply]})["verdict"] == bc.CLEARED
+
+
+def test_an_agent_reply_on_a_blocker_tasks_thread_is_read():
+    it, reply = _threaded_ask()
+    holder = task("t-hold0001", reviews=[it])
+    t = task("t-subj0001", notes=[note("Waiting on t-hold0001.", NOW - 5 * HOUR)])
+    assert one([holder, t], "t-subj0001", threads={"t-hold0001": [reply]})["verdict"] == bc.CLEARED
+    t2 = task("t-subj0002", notes=[note("Waiting on r-openitem01.", NOW - 5 * HOUR)])
+    assert one([holder, t2], "t-subj0002", threads={"t-hold0001": [reply]})["verdict"] == bc.CLEARED
+
+
+def test_a_blocker_tasks_unreadable_threads_make_the_ask_could_not_judge():
+    it, _ = _threaded_ask()
+    holder = task("t-hold0001", reviews=[it])
+    t = task("t-subj0001", notes=[note("Waiting on t-hold0001.", NOW - 5 * HOUR)])
+    r = one([holder, t], "t-subj0001", fail={("threads", "t-hold0001")})
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["unjudged"] == ["GET threads of t-hold0001: timed out"]
+
+
+def test_a_branch_of_another_task_is_not_read_as_that_task():
+    dep = task("t-blkr01", "done")
+    t = task("t-subj0001", notes=[note("Blocked until branch t-blkr01-fx is reviewed.")])
+    r = one([dep, t], "t-subj0001")
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["unjudged"] == ["names task t-blkr01-fx, which is on no board read"]
+
+
+def test_the_tasks_own_items_and_edges_named_outside_the_claim_are_not_could_not_judge():
+    t = task("t-subj0001", reviews=[item("r-openitem01")],
+             notes=[note("Filed r-openitem01 yesterday. Blocked on the owner.")])
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.CLEARED and r["unjudged"] == []
+    dep = task("t-blkr0001", "in-progress", assignee="Other agent")
+    t2 = task("t-subj0002", after=["t-blkr0001"], notes=[note("Rebased on t-blkr0001. Waiting on it.")])
+    r2 = one([dep, t2], "t-subj0002")
+    assert r2["verdict"] == bc.FLAGGED and r2["unjudged"] == []
+
+
+def test_an_id_outside_the_claim_does_not_cancel_a_weak_finding():
+    dep = task("t-blkr0001", "in-progress", assignee="Other agent")
+    t = task("t-subj0001", notes=[note("Waiting on t-blkr0001. See r-elsewh001.")])
+    r = one([dep, t], "t-subj0001")
+    assert r["verdict"] == bc.FLAGGED
+    assert r["evidence"][0].startswith("blocker task t-blkr0001 is agent work")
+    assert r["unjudged"] and "r-elsewh001" in r["unjudged"][0]
+
+
+def test_a_quoted_passage_that_spans_sentences_names_no_blocker():
+    dep = task("t-blkr0001", "done")
+    t = task("t-subj0001", notes=[note('Waiting on the owner. He said "we are blocked on t-blkr0001. Odd." today.')])
+    r = one([dep, t], "t-subj0001")
+    assert not any("t-blkr0001 is done" in e for e in r["evidence"])

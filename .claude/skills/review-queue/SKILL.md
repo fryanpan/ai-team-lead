@@ -56,6 +56,12 @@ This section is temporary. Remove it when leads file review items and keep them 
 - **"Today's list" means today's goals, not the hit-list lines.** A hit-list line names his next
   action. The goal it serves can need many more items than that line names.
 
+- **File a question about a project's work on that project's board, never on the Team Lead plan
+  doc.** Send it to the owning lead, which files it with its own work. The Team Lead board holds
+  only asks no lead owns: his personal replies, fleet tooling, and the weekly plan itself. Set
+  2026-12-17, after two project leads' questions sat on the plan doc. Bryan:
+  *"Why are there a bunch of review items in Team Lead that should be elsewhere?"*
+
 ## 3. Make each item readable on a phone
 
 - **The headline is the ask in his words** ("Watch the two demo videos"), not a

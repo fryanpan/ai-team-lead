@@ -1,6 +1,6 @@
 """Tests for scripts/blocked_claim_check.py.
 
-Run: uv run --with pytest python -m pytest scripts/test_blocked_claim_check.py
+Run: uv run --with pytest python -m pytest tests/test_blocked_claim_check.py
 
 The board server and GitHub are replaced by FakeSources, which answers in the
 server's own shapes (task rows from GET /workspaces/<ws>/tasks?format=json,
@@ -19,7 +19,8 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+SCRIPTS = HERE.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS))
 import blocked_claim_check as bc  # noqa: E402
 
 NOW = 1_800_000_000_000          # a fixed clock, in ms
@@ -31,7 +32,7 @@ PERSON = {"id": "user-owner01", "name": "Owner", "kind": "known"}
 
 def task(tid, status="todo", **kw):
     row = {"id": tid, "workspaceId": WS, "title": f"title of {tid}", "assignee": "Builder",
-           "assigneeKind": "agent", "ownerKind": "agent", "goal": "g-goal00001", "order": 1,
+           "assigneeKind": "agent", "goal": "g-goal00001", "order": 1,
            "status": status, "after": [], "links": [], "transitions": [], "notes": [],
            "createdAt": NOW - 100 * HOUR, "updatedAt": NOW - HOUR}
     row.update(kw)
@@ -65,7 +66,7 @@ class FakeSources:
     def __init__(self, boards, threads=None, prs=None, linked=None, fail=()):
         self.boards, self._threads, self._prs = boards, threads or {}, prs or {}
         self._linked, self.fail = linked or {}, set(fail)
-        self.pr_calls = []
+        self.pr_calls, self.thread_calls = [], []
 
     def tasks(self, ws):
         if ("board", ws) in self.fail:
@@ -73,6 +74,7 @@ class FakeSources:
         return self.boards[ws]
 
     def threads(self, ws, tid):
+        self.thread_calls.append(tid)
         if ("threads", tid) in self.fail:
             raise bc.SourceError(f"GET threads of {tid}: timed out")
         return self._threads.get(tid, [])
@@ -163,7 +165,7 @@ def test_a_wait_naming_an_open_item_is_cleared():
 
 
 def test_an_edge_onto_a_person_owned_task_is_cleared():
-    dep = task("t-blkr0001", assignee="Owner", assigneeKind="person", ownerKind="person")
+    dep = task("t-blkr0001", assignee="Owner", assigneeKind="person")
     t = task("t-subj0001", after=["t-blkr0001"],
              transitions=[{"ts": NOW - 3 * HOUR, "from": "todo", "to": "in-progress", "by": AGENT}])
     r = one([dep, t], "t-subj0001")
@@ -192,11 +194,11 @@ def test_a_claim_on_an_item_the_owner_already_answered_is_flagged():
 
 
 def test_a_claim_on_a_withdrawn_item_is_flagged():
-    t = task("t-subj0001", reviews=[item("r-withdrawn", withdrawn_at=NOW - 3 * HOUR)],
-             notes=[note("Waits on r-withdrawn.")])
+    t = task("t-subj0001", reviews=[item("r-withdrwn1", withdrawn_at=NOW - 3 * HOUR)],
+             notes=[note("Waits on r-withdrwn1.")])
     r = one([t], "t-subj0001")
     assert r["verdict"] == bc.FLAGGED
-    assert r["evidence"][0].startswith("named item r-withdrawn was withdrawn")
+    assert r["evidence"][0].startswith("named item r-withdrwn1 was withdrawn")
 
 
 def test_a_wait_that_names_nothing_a_person_holds_is_flagged():
@@ -300,9 +302,9 @@ def test_unreadable_threads_make_an_otherwise_cleared_task_could_not_judge():
 
 
 def test_a_row_in_an_unexpected_shape_is_could_not_judge_and_the_rest_still_run():
-    broken = task("t-subj0001", reviews=[{"id": "r-badshape1"}], notes=[note("Waits on r-badshape1.")])
+    broken = task("t-subj0001", reviews=["not a review item"], notes=[note("Waits on the owner.")])
     fine = task("t-subj0002", "in-progress", externalWait=wait("the next CI run"))
-    got, _, _ = judge_all([broken, fine])
+    got, _, _ = judge_all([broken, "not a task row", fine])
     assert got["t-subj0001"]["verdict"] == bc.UNJUDGED
     assert got["t-subj0001"]["unjudged"][0].startswith("judging this row failed:")
     assert got["t-subj0002"]["verdict"] == bc.FLAGGED
@@ -348,7 +350,7 @@ def test_without_a_server_address_it_says_could_not_run(tmp_path):
     reg = tmp_path / "registry.yaml"
     reg.write_text("local:\n  hive_url: http://h\nprojects:\n  a:\n    workspace_id: w-board001\n")
     env = {"PATH": "/usr/bin:/bin", "TEAM_LEAD_LOCAL_CONFIG": str(reg)}
-    out = subprocess.run([sys.executable, str(HERE / "blocked_claim_check.py"), "--registry", str(reg)],
+    out = subprocess.run([sys.executable, str(SCRIPTS / "blocked_claim_check.py"), "--registry", str(reg)],
                          capture_output=True, text=True, env=env)
     assert out.returncode == 2
     assert out.stdout.startswith("COULD NOT RUN:") and "board_server_url" in out.stdout
@@ -360,3 +362,187 @@ def test_without_a_server_address_it_says_could_not_run(tmp_path):
     ([bc.CLEARED, bc.UNJUDGED], {}, 3), ([], {"w-x": "down"}, 3)])
 def test_exit_code_separates_flagged_from_could_not_judge(verdicts, errors, code):
     assert bc.exit_code([{"verdict": v} for v in verdicts], errors) == code
+
+
+# --- review round 1 ----------------------------------------------------------------------
+
+def test_an_after_edge_to_a_task_on_no_board_read_is_could_not_judge():
+    t = task("t-subj0001", after=["t-gone0001"], notes=[note("Blocked on the owner.")])
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["unjudged"] == ["after edge to task t-gone0001, which is on no board read"]
+
+
+def test_a_weak_finding_beside_a_source_that_could_not_be_read_is_could_not_judge():
+    dep = task("t-blkr0001", "in-progress", assignee="Other agent")
+    t = task("t-subj0001", notes=[note("Waiting on t-blkr0001 and PR #12.")])
+    prs = {("owner/repo", 12): bc.SourceError("gh down")}
+    r = one([dep, t], "t-subj0001", prs=prs)
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["unjudged"] == ["gh down"]
+
+
+def test_unreadable_threads_make_even_a_strong_finding_could_not_judge():
+    dep = task("t-blkr0001", "done")
+    t = task("t-subj0001", notes=[note("Blocked until t-blkr0001 lands.")])
+    r = one([dep, t], "t-subj0001", fail={("threads", "t-subj0001")})
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["unjudged"][0].startswith("task threads unreadable")
+
+
+def test_unreadable_threads_on_a_row_with_nothing_said_elsewhere_is_could_not_judge():
+    t = task("t-subj0001")
+    r = one([t], "t-subj0001", fail={("threads", "t-subj0001")})
+    assert r is not None and r["verdict"] == bc.UNJUDGED
+
+
+def test_a_statement_after_a_declared_wait_supersedes_it():
+    t = task("t-subj0001", "in-progress", externalWait=wait("the next CI failure", declared=NOW - 3 * HOUR),
+             notes=[note("Wrote the tests; two left.", NOW - HOUR)])
+    assert one([t], "t-subj0001") is None
+
+
+def test_a_declared_wait_after_the_last_statement_still_stands():
+    t = task("t-subj0001", "in-progress", externalWait=wait("the next CI failure", declared=NOW - HOUR),
+             notes=[note("Wrote the tests; two left.", NOW - 3 * HOUR)])
+    assert one([t], "t-subj0001")["verdict"] == bc.FLAGGED
+
+
+def test_an_item_with_no_review_key_is_read_not_failed():
+    t = task("t-subj0001", reviews=[{"id": "r-nokey0001"}], notes=[note("Blocked on r-nokey0001.")])
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.CLEARED
+    assert r["held"] == ["open item r-nokey0001: "]
+
+
+def test_person_comments_with_no_timestamp_are_read_not_failed():
+    t = task("t-subj0001", reviews=[item("r-openitem01")], notes=[note("Waiting on r-openitem01.")])
+    threads = {"t-subj0001": [{"id": "th1", "status": "open", "comments": [
+        comment(PERSON, "First.", None), comment(PERSON, "Second.", None)]}]}
+    r = one([t], "t-subj0001", threads=threads)
+    assert r["verdict"] == bc.CLEARED
+
+
+class _Resp:
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self.body
+
+
+def test_an_http_protocol_error_is_a_source_error(monkeypatch):
+    import http.client
+
+    def boom(url, timeout):
+        raise http.client.BadStatusLine("garbage")
+    monkeypatch.setattr(bc.urllib.request, "urlopen", boom)
+    with pytest.raises(bc.SourceError):
+        bc.Sources("http://board.test").tasks(WS)
+
+
+def test_a_404_on_a_task_body_doc_means_no_threads(monkeypatch):
+    import urllib.error
+
+    def not_found(url, timeout):
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+    monkeypatch.setattr(bc.urllib.request, "urlopen", not_found)
+    src = bc.Sources("http://board.test")
+    assert src.threads(WS, "t-subj0001") == []
+    with pytest.raises(bc.SourceError):
+        src.tasks(WS)
+
+
+def test_a_500_on_a_task_body_doc_is_a_source_error(monkeypatch):
+    import urllib.error
+
+    def err(url, timeout):
+        raise urllib.error.HTTPError(url, 500, "Server Error", {}, None)
+    monkeypatch.setattr(bc.urllib.request, "urlopen", err)
+    with pytest.raises(bc.SourceError):
+        bc.Sources("http://board.test").threads(WS, "t-subj0001")
+
+
+def test_a_bare_hash_number_is_not_read_as_a_pr():
+    t = task("t-subj0001", notes=[note("Waiting on issue #12 upstream.")])
+    got, _, src = judge_all([t])
+    assert src.pr_calls == []
+    assert got["t-subj0001"]["verdict"] == bc.FLAGGED
+
+
+def test_an_option_with_only_a_person_part_is_not_an_agent_part():
+    t = task("t-subj0001", reviews=[item("r-openitem01", options=[
+        ("Sign it", "You sign the contract."), ("Prepare a counter", "Draft other terms.")])],
+             notes=[note("Waiting on r-openitem01.")])
+    assert one([t], "t-subj0001")["verdict"] == bc.CLEARED
+
+
+def test_a_claim_in_a_resolved_thread_is_not_the_standing_statement():
+    t = task("t-subj0001")
+    threads = {"t-subj0001": [{"id": "th1", "status": "resolved", "comments": [
+        comment(AGENT, "Blocked on the owner.", NOW - HOUR)]}]}
+    assert one([t], "t-subj0001", threads=threads) is None
+
+
+def test_a_transition_note_a_person_wrote_is_not_the_agents_claim():
+    t = task("t-subj0001", transitions=[{"ts": NOW - HOUR, "from": "in-progress", "to": "todo",
+                                         "by": {"id": "user-owner01", "name": "Owner", "kind": "person"},
+                                         "note": "Blocked on the vendor quote."}])
+    assert one([t], "t-subj0001") is None
+
+
+def test_threads_are_not_fetched_for_triage_rows():
+    t = task("t-subj0001", "triage")
+    _, _, src = judge_all([t])
+    assert src.thread_calls == []
+
+
+@pytest.mark.parametrize("author", [
+    {"id": "known-owner", "name": "Owner", "kind": "known"},
+    {"id": "anon-1234", "name": "Guest", "kind": "anon"},
+    {"id": "x", "name": "Owner", "kind": "Person"}])
+def test_a_person_is_counted_the_way_the_server_counts_one(author):
+    t = task("t-subj0001", reviews=[item("r-openitem01")],
+             notes=[note("Waiting on r-openitem01.", NOW - 5 * HOUR)])
+    threads = {"t-subj0001": [{"id": "th1", "status": "open", "comments": [
+        comment(author, "Go ahead with the first part.", NOW - 3 * HOUR)]}]}
+    r = one([t], "t-subj0001", threads=threads)
+    assert r["verdict"] == bc.FLAGGED
+    assert r["evidence"][0].startswith("a person commented last on an open thread")
+
+
+@pytest.mark.parametrize("author", [
+    {"id": "known-agent", "name": "X", "kind": "known"},
+    {"id": "x", "name": "Agent", "kind": "known"},
+    {"id": "x", "name": "X", "kind": "agent"},
+    {"id": "x", "name": "X"}])
+def test_an_agent_is_counted_the_way_the_server_counts_one(author):
+    assert bc.is_person_author(author) is False
+
+
+def test_ids_named_outside_the_claim_sentence_are_not_the_blocker():
+    dep = task("t-blkr0001", "done")
+    t = task("t-subj0001", reviews=[item("r-openitem01")],
+             notes=[note("Finished t-blkr0001. Still blocked on the owner.")])
+    assert one([dep, t], "t-subj0001")["verdict"] == bc.CLEARED
+
+
+def test_a_task_assigned_to_human_is_held_by_a_person():
+    dep = task("t-blkr0001", assignee="human", assigneeKind=None)
+    t = task("t-subj0001", notes=[note("Waits on t-blkr0001.")])
+    r = one([dep, t], "t-subj0001")
+    assert r["verdict"] == bc.CLEARED
+    assert r["held"] == ["task t-blkr0001 is open and assigned to a person (human)"]
+
+
+def test_a_hyphenated_word_is_not_a_task_id():
+    t = task("t-subj0001", reviews=[item("r-openitem01")],
+             notes=[note("Blocked on the t-shirt-art mockup in r-openitem01.")])
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.CLEARED and r["unjudged"] == []

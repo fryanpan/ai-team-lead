@@ -202,7 +202,7 @@ BASE_CHECKS = [
     # --- exactly one listener per port: two in different address families
     #     both bind successfully and silently steal each other's traffic ---
     {"type": "port", "port": "{port:notion_receiver_url}", "name": "notion receiver", "skip": "notion bridge retired 2026-09-12"},
-    {"type": "port", "port": 8787, "name": "live-feedback"},
+    {"type": "port", "port": "{port:board_server_url}", "name": "live-feedback"},
     {"type": "port", "port": "{port:github_broker_url}", "name": "github broker"},
     {"type": "port", "port": "{port:hive_url}", "name": "claude-hive"},
 
@@ -215,7 +215,7 @@ BASE_CHECKS = [
     # -- a wrong service on the port, an error page, or a stale static response
     # all read green.
     {"type": "http", "name": "live-feedback local", "expect": "<title>Workspaces</title>",
-     "url": "http://127.0.0.1:8787/"},
+     "url": "{local:board_server_url}/"},
     # End-to-end through the cloudflared tunnel, mirroring the notion one. The
     # launchd check on that tunnel only asserts a live PID, so a wedged or
     # misrouted tunnel -- precisely the bug class this checker exists for -- read

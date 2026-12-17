@@ -35,6 +35,7 @@ Exit: 0 no flags and nothing unjudged, 1 at least one flag, 3 no flags but
 something could not be judged, 2 could not run.
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -76,20 +77,24 @@ SELF_CLAIM = re.compile(
     r"(?:is |stays |remains )?(?:still )?(?:blocked|waiting|waits|stuck)\b",
     re.I)
 
-REVIEW_ID = re.compile(r"\br-[A-Za-z0-9_-]{8,}")
-TASK_ID = re.compile(r"\bt-[A-Za-z0-9_-]{8,}")
+# A board id is random letters, digits, _ and -, so it carries a digit or a
+# capital. That keeps a hyphenated word such as "t-shirt-art" out.
+REVIEW_ID = re.compile(r"(?<![\w-])r-(?=[A-Za-z0-9_-]*[A-Z0-9])[A-Za-z0-9_-]{8,}(?![\w-])")
+TASK_ID = re.compile(r"(?<![\w-])t-(?=[A-Za-z0-9_-]*[A-Z0-9])[A-Za-z0-9_-]{8,}(?![\w-])")
 PR_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
-PR_REF = re.compile(r"\b(?:PRs?|pull requests?)\s*#?(\d+)\b|(?<![\w/&])#(\d+)\b", re.I)
+# Only "PR #n" or "pull request #n": a bare #n is as often an issue or a step.
+PR_REF = re.compile(r"\b(?:PRs?|pull requests?)\s*#?(\d+)\b", re.I)
 
 # An open item whose own text says nothing waits on it cannot be a blocker.
 SAYS_NONBLOCKING = re.compile(
     r"\bnothing (?:else )?waits on (?:this|it)\b|\b(?:does not|doesn't|won't|will not) block\b"
     r"|\bnot blocking\b|\bblocks nothing\b", re.I)
 # An option that splits the work so the agent does a part first ("prep, you
-# upload"). Heuristic: the evidence line says so.
-AGENT_PART_OPTION = re.compile(
-    r"\bprep\b|\bprepare\b|\bI(?:'ll| will) (?:prep|draft|build|stage|write|do)\b"
-    r"|\byou (?:upload|send|post|click|press|run|sign)\b", re.I)
+# upload"). It needs both halves in one option: an agent part and a person
+# part. Heuristic: the evidence line says so.
+AGENT_PART = re.compile(
+    r"\bprep\b|\bI(?:'ll| will)? (?:prep|prepare|draft|build|stage|write|do)\b", re.I)
+PERSON_PART = re.compile(r"\byou (?:upload|send|post|click|press|run|sign)\b", re.I)
 
 
 QUOTED = re.compile(r"\"[^\"\n]{0,200}\"|\u201c[^\u201d\n]{0,200}\u201d")
@@ -188,11 +193,16 @@ class Sources:
         self.timeout = timeout
         self._pr = {}
 
-    def _get(self, path):
+    def _get(self, path, missing_ok=False):
+        """The JSON answer, or None for a 404 when missing_ok."""
         try:
             with urllib.request.urlopen(self.server + path, timeout=self.timeout) as r:
                 body = r.read()
-        except (urllib.error.URLError, OSError) as e:
+        except urllib.error.HTTPError as e:
+            if missing_ok and e.code == 404:
+                return None
+            raise SourceError(f"GET {path}: {e}")
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             raise SourceError(f"GET {path}: {e}")
         try:
             return json.loads(body)
@@ -207,7 +217,11 @@ class Sources:
 
     def threads(self, ws, task_id):
         doc = urllib.parse.quote("task:" + task_id, safe="")
-        d = self._get(f"/workspaces/{ws}/docs/{doc}/threads")
+        # The body doc is created on first write, so a task nobody has
+        # commented on answers 404: that is "no threads", not a failed read.
+        d = self._get(f"/workspaces/{ws}/docs/{doc}/threads", missing_ok=True)
+        if d is None:
+            return []
         if not isinstance(d, dict) or not isinstance(d.get("threads"), list):
             raise SourceError(f"threads of {task_id}: no threads list in the answer")
         return d["threads"]
@@ -256,11 +270,33 @@ def review_open(item):
 
 
 def is_person_task(t):
-    return t.get("assigneeKind") == "person" or t.get("ownerKind") == "person"
+    return (t.get("assigneeKind") == "person"
+            or str(t.get("assignee") or "").strip().lower() == "human")
 
 
 def is_person_author(author):
-    return isinstance(author, dict) and str(author.get("id", "")).startswith("user-")
+    """The server's classifyActor: agent by kind, id or name, else a person.
+
+    An author with no kind is an agent; any other kind (known, anon, person)
+    is a person unless its id or name marks an agent.
+    """
+    if not isinstance(author, dict):
+        return False
+    kind = str(author.get("kind") or "").lower()
+    aid = str(author.get("id") or "")
+    if kind == "agent" or aid == "known-agent" or aid.startswith("agent-") or author.get("name") == "Agent":
+        return False
+    if kind == "person":
+        return True
+    return bool(kind)
+
+
+def thread_open(th):
+    return th.get("status") in (None, "open")
+
+
+def ts_of(x):
+    return (x.get("ts") if isinstance(x, dict) else None) or 0
 
 
 def fmt_ts(ms):
@@ -274,9 +310,12 @@ def statements(task, threads):
         if n.get("kind") == "status" and n.get("text"):
             out.append((n.get("ts") or 0, "status note", n["text"]))
     for tr in task.get("transitions") or []:
-        if tr.get("note"):
+        # A person moving the row and leaving a note is not the agent's claim.
+        if tr.get("note") and not is_person_author(tr.get("by")):
             out.append((tr.get("ts") or 0, f"transition to {tr.get('to')}", tr["note"]))
     for th in threads or []:
+        if not thread_open(th):
+            continue
         for c in th.get("comments") or []:
             if not is_person_author(c.get("author")) and c.get("text"):
                 out.append((c.get("ts") or 0, "thread comment", c["text"]))
@@ -287,20 +326,20 @@ def statements(task, threads):
 def last_person_comment(threads):
     best = None
     for th in threads or []:
-        if th.get("status") not in (None, "open"):
+        if not thread_open(th):
             continue
         for c in th.get("comments") or []:
-            if is_person_author(c.get("author")) and (best is None or c.get("ts", 0) > best.get("ts", 0)):
+            if is_person_author(c.get("author")) and (best is None or ts_of(c) > ts_of(best)):
                 best = c
     return best
 
 
 def pr_refs(text, repos):
-    """[(repo or None, number)]. A bare #n is resolved only when the board has one repo."""
+    """[(repo or None, number)]. "PR #n" is resolved only when the board has one repo."""
     refs = [(r, int(n)) for r, n in PR_URL.findall(text)]
     stripped = PR_URL.sub(" ", text)
-    for a, b in PR_REF.findall(stripped):
-        n = int(a or b)
+    for num in PR_REF.findall(stripped):
+        n = int(num)
         refs.append((repos[0] if len(repos) == 1 else None, n))
     seen, out = set(), []
     for ref in refs:
@@ -320,19 +359,25 @@ class Index:
         self.review = {}
         for rows in boards.values():
             for t in rows:
+                if not isinstance(t, dict) or not t.get("id"):
+                    continue
                 self.task[t["id"]] = t
                 for r in t.get("reviews") or []:
-                    self.review[r["id"]] = (r, t)
+                    if isinstance(r, dict) and r.get("id"):
+                        self.review[r["id"]] = (r, t)
 
 
 def find_claim(task, threads, now):
     """(kind, ts, source, text) of the task's standing claim, or None."""
     wait = task.get("externalWait")
-    if wait and (wait.get("until") or 0) > now:
-        return ("declared wait", wait.get("declaredAt") or wait.get("since") or 0,
-                f"declare_wait by {wait.get('by', '?')}, until {fmt_ts(wait.get('until'))}",
-                wait.get("what") or "")
     st = statements(task, threads)
+    if wait and (wait.get("until") or 0) > now:
+        declared = wait.get("declaredAt") or wait.get("since") or 0
+        # A statement made after the wait was declared is the agent's later word.
+        if not st or declared >= st[-1][0]:
+            return ("declared wait", declared,
+                    f"declare_wait by {wait.get('by', '?')}, until {fmt_ts(wait.get('until'))}",
+                    wait.get("what") or "")
     if st:
         ts, source, text = st[-1]
         if is_claim(text, task.get("status")):
@@ -352,20 +397,32 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     """
     if task.get("status") not in CLAIM_STATUSES:
         return None
-    open_after = [a for a in task.get("after") or []
-                  if a in index.task and is_open_task(index.task[a])]
-    claim = find_claim(task, threads, now)
-    # An edge onto agent work, with nothing said, is a plan's order: the board
-    # draws the row blocked, but nobody claimed a person holds it up.
-    if claim is None and not any(reaches_person(index.task[a], index, now) for a in open_after):
-        return None
-
     res = {"board": ws, "task": task["id"], "title": task.get("title", ""),
            "status": task.get("status"), "assignee": task.get("assignee", ""),
            "claims": [], "evidence": [], "held": [], "unjudged": []}
+    if threads_error:
+        # The latest statement may be in the threads, so no claim can be
+        # judged, or ruled out, without them.
+        res["unjudged"].append(f"task threads unreadable: {threads_error}")
+        res["verdict"] = UNJUDGED
+        res["weak_beside_held"] = []
+        return res
+    after = [a for a in task.get("after") or [] if isinstance(a, str)]
+    missing_after = [a for a in after if a not in index.task]
+    open_after = [a for a in after if a in index.task and is_open_task(index.task[a])]
+    claim = find_claim(task, threads, now)
+    # An edge onto agent work, with nothing said, is a plan's order: the board
+    # draws the row blocked, but nobody claimed a person holds it up. An edge
+    # onto a task no board shows could be either, so it is judged.
+    if (claim is None and not missing_after
+            and not any(reaches_person(index.task[a], index, now) for a in open_after)):
+        return None
+
     strong, weak, held, unjudged = [], [], res["held"], res["unjudged"]
-    if open_after:
-        res["claims"].append(f"block_task: after {', '.join(open_after)}")
+    if open_after or missing_after:
+        res["claims"].append(f"block_task: after {', '.join(open_after + missing_after)}")
+    for a in missing_after:
+        unjudged.append(f"after edge to task {a}, which is on no board read")
     claim_ts = claim[1] if claim else 0
     text, whole = "", ""
     if claim:
@@ -376,12 +433,12 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         text = whole if kind == "declared wait" else claim_sentences(whole)
 
     def ids(rx):
-        found = rx.findall(text)
-        return found if found else rx.findall(whole)
+        # The claim sentences only: an id elsewhere in the note is other work.
+        return rx.findall(text)
 
     # 1. Blocking tasks: `after` edges and task ids the claim names.
     for tid in dict.fromkeys(open_after + ids(TASK_ID)):
-        if tid == task["id"]:
+        if tid == task["id"] or tid in missing_after:
             continue
         dep = index.task.get(tid)
         if dep is None:
@@ -423,13 +480,13 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
             strong.append(f"named item {rid} was answered {fmt_ts(ans.get('ts'))} by "
                           f"{ans.get('by', '?')} (\"{str(ans.get('text', ''))[:60]}\"), {when} the claim")
         else:
-            held.append(f"open item {rid}: {item['review'].get('headline', '')[:80]}")
+            held.append(f"open item {rid}: {(item.get('review') or {}).get('headline', '')[:80]}")
             check_item_parts(item, strong.append)
     own = task.get("reviews") or []
     own_open = [r for r in own if review_open(r)]
     if not named_items and own_open:
         held.append(f"task's own open item {own_open[-1]['id']}: "
-                    f"{own_open[-1]['review'].get('headline', '')[:80]}")
+                    f"{(own_open[-1].get('review') or {}).get('headline', '')[:80]}")
         for r in own_open:
             check_item_parts(r, strong.append)
 
@@ -468,15 +525,12 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         if th.get("status", "open") == "open" and cs and not is_person_author(cs[-1].get("author")):
             held.append(f"linked open thread {th.get('id')} ends on an agent's comment, "
                         "awaiting a person (a thread, not a review item)")
-    if threads_error:
-        unjudged.append(f"task threads unreadable: {threads_error}")
-    else:
-        pc = last_person_comment(list(threads or []) + linked)
-        st = statements(task, list(threads or []) + linked)
-        last_agent = st[-1][0] if st else 0
-        if pc and pc.get("ts", 0) > max(last_agent, claim_ts):
-            strong.append(f"a person commented last on an open thread ({fmt_ts(pc['ts'])}: "
-                          f"\"{pc.get('text', '')[:80]}\") and no agent statement followed")
+    pc = last_person_comment(list(threads or []) + linked)
+    st = statements(task, list(threads or []) + linked)
+    last_agent = st[-1][0] if st else 0
+    if pc and ts_of(pc) > max(last_agent, claim_ts):
+        strong.append(f"a person commented last on an open thread ({fmt_ts(pc.get('ts'))}: "
+                      f"\"{str(pc.get('text') or '')[:80]}\") and no agent statement followed")
 
     # 5. Nothing a person holds.
     if not held and not strong and not weak and not unjudged:
@@ -490,9 +544,12 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
             msg += ", and the task has no open item for a person"
         weak.append(msg)
 
-    if strong or (weak and not held):
+    # A strong finding stands alone. A weak one means "nothing a person
+    # holds", which a source that could not be read may contradict.
+    weak_counts = bool(weak) and not held and not unjudged
+    if strong or weak_counts:
         res["verdict"] = FLAGGED
-        res["evidence"] = strong + (weak if not held else [])
+        res["evidence"] = strong + (weak if weak_counts else [])
     elif unjudged:
         res["verdict"] = UNJUDGED
     else:
@@ -507,7 +564,7 @@ def check_item_parts(item, flag):
         flag(f"open item {item['id']} says in its own text that nothing waits on it")
     for opt in rv.get("options") or []:
         words = f"{opt.get('label', '')} {opt.get('detail', '')}"
-        if AGENT_PART_OPTION.search(words):
+        if AGENT_PART.search(words) and PERSON_PART.search(words):
             flag(f"open item {item['id']} offers option \"{opt.get('label', '')[:50]}\", "
                  "which splits off a part the agent can do first (wording match)")
             break
@@ -526,13 +583,14 @@ def run(boards, sources, now, repos_by_board):
     results = []
     for ws, tasks in rows.items():
         for t in tasks:
-            if not is_open_task(t):
+            if not isinstance(t, dict) or not is_open_task(t):
                 continue
             threads, terr = None, None
-            try:
-                threads = sources.threads(ws, t["id"])
-            except SourceError as e:
-                terr = str(e)
+            if t.get("status") in CLAIM_STATUSES:
+                try:
+                    threads = sources.threads(ws, t["id"])
+                except SourceError as e:
+                    terr = str(e)
             try:
                 r = judge(t, ws, index, sources, repos_by_board.get(ws, []), now, threads, terr)
             except Exception as e:  # a row in a shape this script does not expect

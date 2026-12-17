@@ -22,24 +22,38 @@ CONFIRM = ["Continue", "Go Back"]
 
 
 class FakePane:
-    def __init__(self):
+    def __init__(self, lag=0, header_stays=False, numbered=False):
         self.screen, self.cursor, self.keys = "dialog", 0, []
+        self.lag, self.header_stays, self.numbered = lag, header_stays, numbered
+        self.shown = None  # (screen, cursor) the pane renders; lags the truth
+        self.pending = 0
 
     def lines(self):
         return DIALOG if self.screen == "dialog" else CONFIRM
 
     def capture(self, _s):
-        if self.screen == "live":
+        # A lagging pane keeps showing the previous state for `lag` captures.
+        if self.pending > 0 and self.shown is not None:
+            self.pending -= 1
+            screen, cursor = self.shown
+        else:
+            screen, cursor = self.screen, self.cursor
+            self.shown = (screen, cursor)
+        if screen == "live":
             return "> \nauto mode on (shift+tab to cycle)"
-        out = (HEADER if self.screen == "dialog" else ["Are you sure?"])
-        out = out + [("\u276f " if i == self.cursor else "  ") + l
-               for i, l in enumerate(self.lines())]
+        opts = DIALOG if screen == "dialog" else CONFIRM
+        out = (HEADER if screen == "dialog" or self.header_stays
+               else ["Are you sure?"])
+        out = out + [("\u276f " if i == cursor else "  ")
+                     + (f"{i + 1}. " if self.numbered else "") + l
+                     for i, l in enumerate(opts)]
         footer = "enter to confirm \u00b7 esc to exit"
         return "\n".join(out + [footer])
 
     def send(self, _s, *keys):
         for k in keys:
             self.keys.append(k)
+            self.pending = self.lag
             n = len(self.lines())
             if k == "Down":
                 self.cursor = min(self.cursor + 1, n - 1)
@@ -56,14 +70,17 @@ class FakePane:
         return True
 
 
-@pytest.fixture
-def pane(monkeypatch):
-    p = FakePane()
+def _install(monkeypatch, p):
     monkeypatch.setattr(respawn, "tmux_capture_pane", p.capture)
     monkeypatch.setattr(respawn, "tmux_send_keys", p.send)
     monkeypatch.setattr(respawn, "tmux_send_enter", lambda s: p.send(s, "Enter"))
     monkeypatch.setattr(respawn.time, "sleep", lambda _x: None)
     return p
+
+
+@pytest.fixture
+def pane(monkeypatch):
+    return _install(monkeypatch, FakePane())
 
 
 def test_account_dialog_reaches_live_session(pane):
@@ -82,3 +99,23 @@ def test_no_enter_when_target_never_highlighted(pane, monkeypatch):
     monkeypatch.setattr(pane, "send", lambda s, *k: True)
     assert not respawn.select_and_confirm("s", "No such option", "Down")
     assert "Enter" not in pane.keys
+
+
+def test_lagging_redraw_does_not_misfire(monkeypatch):
+    p = _install(monkeypatch, FakePane(lag=2))
+    respawn.auto_accept_dialogs_tmux(["s"])
+    assert p.screen == "live"
+    assert not p.screen.startswith("wrong")
+
+
+def test_confirm_screen_with_header_still_in_view(monkeypatch):
+    p = _install(monkeypatch, FakePane(header_stays=True))
+    respawn.auto_accept_dialogs_tmux(["s"])
+    assert p.screen == "live"
+    assert p.keys.count("Down") == 3  # no Down presses on the confirm screen
+
+
+def test_numbered_options(monkeypatch):
+    p = _install(monkeypatch, FakePane(numbered=True))
+    respawn.auto_accept_dialogs_tmux(["s"])
+    assert p.screen == "live"

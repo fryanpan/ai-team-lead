@@ -335,6 +335,7 @@ ACCOUNT_DIALOG_PATTERNS = [
     "This session belongs to another account",
 ]
 ACCOUNT_CHOICE = "Continue, and don't ask again"
+ACCOUNT_FIRST_MARKER = "Exit Claude Code"
 ACCOUNT_CONFIRM_MARKER = "Go Back"
 ACCOUNT_CONFIRM_CHOICE = "Continue"
 KEY_SETTLE_SEC = 0.3
@@ -1319,41 +1320,68 @@ def tmux_send_enter(session: str) -> bool:
     return tmux_send_keys(session, "Enter")
 
 
+def _option_text(line: str) -> str:
+    """An option line without cursor, indent or a leading "N." number."""
+    t = line.strip().lstrip("\u276f").strip()
+    return re.sub(r"^\d+\.\s+", "", t)
+
+
 def highlighted_line(pane: str) -> str:
     """The text of the selected option (the line led by the cursor), or ''."""
     for line in reversed(dialog_region(pane).splitlines()):
-        t = line.strip()
-        if t.startswith("\u276f"):
-            return t[1:].strip()
+        if line.strip().startswith("\u276f"):
+            return _option_text(line)
     return ""
+
+
+KEY_WAIT_MAX_SEC = 3.0
+
+
+def _press_and_wait(session: str, key: str, before: str) -> bool:
+    """Send `key`, then poll until the highlight differs from `before`.
+    False if the key failed or the highlight never changed (stale or at the
+    end of the list)."""
+    if not tmux_send_keys(session, key):
+        return False
+    waited = 0.0
+    while waited <= KEY_WAIT_MAX_SEC:
+        time.sleep(KEY_SETTLE_SEC)
+        waited += KEY_SETTLE_SEC
+        if highlighted_line(tmux_capture_pane(session)) != before:
+            return True
+    return False
 
 
 def select_and_confirm(session: str, target: str, key: str,
                        max_presses: int = 5) -> bool:
     """Move the selection with `key` until the highlighted line starts with
-    `target`, then press Enter. Never presses Enter unless the highlighted line
-    was read back and matched. Returns True if Enter was sent."""
+    `target`, then press Enter. Enter is sent only when two consecutive reads
+    of the highlight both match. Returns True if Enter was sent."""
     for _ in range(max_presses + 1):
-        if highlighted_line(tmux_capture_pane(session)).startswith(target):
-            return tmux_send_enter(session)
-        if not tmux_send_keys(session, key):
+        cur = highlighted_line(tmux_capture_pane(session))
+        if cur.startswith(target):
+            time.sleep(KEY_SETTLE_SEC)
+            again = highlighted_line(tmux_capture_pane(session))
+            if again.startswith(target):
+                return tmux_send_enter(session)
+            continue
+        if not _press_and_wait(session, key, cur):
             return False
-        time.sleep(KEY_SETTLE_SEC)
     return False
 
 
 def handle_account_dialog(session: str, region: str) -> Optional[bool]:
     """Answer the account-mismatch dialog or its confirm screen.
 
-    Returns None when the pane shows neither, otherwise whether keys were sent."""
-    if any(p in region for p in ACCOUNT_DIALOG_PATTERNS):
-        return select_and_confirm(session, ACCOUNT_CHOICE, "Down")
-    # Confirm screen: "Continue" above a preselected "Go Back".
-    lines = [l.strip().lstrip("\u276f").strip() for l in region.splitlines()]
-    if (ACCOUNT_CONFIRM_MARKER in lines and ACCOUNT_CONFIRM_CHOICE in lines
-            and highlighted_line(region) in (ACCOUNT_CONFIRM_MARKER,
-                                              ACCOUNT_CONFIRM_CHOICE)):
+    The screen is told apart by its options, not its header, because the
+    header can still be in view on the confirm screen. Returns None when the
+    pane shows neither, otherwise whether Enter was sent."""
+    options = [_option_text(l) for l in region.splitlines()]
+    if ACCOUNT_CONFIRM_MARKER in options and ACCOUNT_CONFIRM_CHOICE in options:
         return select_and_confirm(session, ACCOUNT_CONFIRM_CHOICE, "Up")
+    if ACCOUNT_FIRST_MARKER in options and any(
+            p in region for p in ACCOUNT_DIALOG_PATTERNS):
+        return select_and_confirm(session, ACCOUNT_CHOICE, "Down")
     return None
 
 

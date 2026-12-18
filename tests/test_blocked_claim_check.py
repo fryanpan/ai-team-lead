@@ -817,3 +817,45 @@ def test_an_unclosed_quote_mark_keeps_the_block_task_edges_in_the_claims():
     r = one([dep, t], "t-subj0001")
     assert r["claims"][0] == "block_task: after t-blkr0001"
     assert r["verdict"] == bc.UNJUDGED and r["unjudged"] == [UNPAIRED_NOTE]
+
+
+# --- an unread doc only matters when nothing else decides the row ----------------------
+
+def test_a_held_row_with_an_unread_doc_stays_cleared_and_lists_the_note():
+    t = task("t-subj0001", reviews=[item("r-openitem01")],
+             links=[{"kind": "doc", "docId": "d-ridedoc1"}],
+             notes=[note("Waiting on r-openitem01 and the edits in d-ridedoc1.")])
+    src = NoDocReads({WS: [t]})
+    results, errors = bc.run([WS], src, NOW, {WS: []})
+    r = results[0]
+    assert r["verdict"] == bc.CLEARED
+    assert r["unjudged"] == ["names a doc; pending suggestions not read (d-ridedoc1)"]
+    assert ("    not read: names a doc; pending suggestions not read (d-ridedoc1)"
+            in bc.report(results, errors, 1, verbose=True).splitlines())
+
+
+def test_a_strong_finding_flags_a_row_with_an_unread_doc():
+    dep = task("t-blkr0001", "done")
+    t = task("t-subj0001", links=[{"kind": "doc", "docId": "d-ridedoc1"}],
+             notes=[note("Blocked on t-blkr0001.")])
+    results, _ = bc.run([WS], NoDocReads({WS: [dep, t]}), NOW, {WS: []})
+    r = {x["task"]: x for x in results}["t-subj0001"]
+    assert r["verdict"] == bc.FLAGGED
+    assert r["unjudged"] == ["links a doc; pending suggestions not read (d-ridedoc1)"]
+
+
+def test_an_unread_doc_with_another_could_not_judge_note_stays_could_not_judge():
+    t = task("t-subj0001", reviews=[item("r-openitem01")],
+             links=[{"kind": "doc", "docId": "d-ridedoc1"}],
+             notes=[note("Waiting on r-openitem01 and r-nowhere01.")])
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.UNJUDGED
+
+
+def test_a_held_row_with_a_doc_named_outside_the_claim_stays_cleared():
+    t = task("t-subj0001", reviews=[item("r-openitem01")],
+             notes=[note("Edited d-ridedoc1. Waiting on r-openitem01.")])
+    results, _ = bc.run([WS], NoDocReads({WS: [t]}), NOW, {WS: []})
+    assert results[0]["verdict"] == bc.CLEARED
+    assert results[0]["unjudged"] == ["the statement names d-ridedoc1 outside the claim sentence; "
+                                      "whether it is the blocker is not guessed"]

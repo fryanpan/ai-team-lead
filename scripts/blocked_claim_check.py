@@ -551,14 +551,16 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     # blocker or may be other work. Neither is guessed. The task's own items
     # and edges are judged anyway, so they are skipped. These notes do not
     # cancel a weak finding about a blocker the claim sentence names.
-    outside = []
+    outside, docs_unread = [], []
     if claim and claim[0] != "declared wait":
         mine = {task["id"], *after, *(r.get("id") for r in own if isinstance(r, dict))}
         for rx in (TASK_ID, REVIEW_ID, DOC_ID):
             for other in ids(rx, whole):
                 if other not in mine and other not in ids(rx):
-                    outside.append(f"the statement names {other} outside the claim sentence; "
-                                   "whether it is the blocker is not guessed")
+                    # A doc is not read, so it can only be an unread hold.
+                    (docs_unread if rx is DOC_ID else outside).append(
+                        f"the statement names {other} outside the claim sentence; "
+                        "whether it is the blocker is not guessed")
 
     def threads_of(owner):
         if owner is task:
@@ -695,16 +697,17 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     #    person, but the server's suggestions route binds the doc, and a bind
     #    can write a stale copy over the file on disk. So no doc is read, and
     #    a named or linked doc is not judged.
+    #    An unread doc can only add a hold, never a strong finding, so its
+    #    note decides the row only when nothing else does.
     named_docs = ids(DOC_ID)
-    for doc in named_docs:
-        unjudged.append(f"names a doc; pending suggestions not read ({doc})")
+    docs_unread += [f"names a doc; pending suggestions not read ({doc})" for doc in named_docs]
     for doc in dict.fromkeys(ln.get("docId") for ln in task.get("links") or []
                              if ln.get("kind") == "doc" and ln.get("docId")):
         if doc not in named_docs:
-            unjudged.append(f"links a doc; pending suggestions not read ({doc})")
+            docs_unread.append(f"links a doc; pending suggestions not read ({doc})")
 
     # 6. Nothing a person holds.
-    if not held and not strong and not weak and not unjudged and not outside:
+    if not held and not strong and not weak and not unjudged and not outside and not docs_unread:
         msg = "the claim names no open item, person-owned task, open PR or open thread"
         answered = [r for r in own if r.get("answer")]
         if answered:
@@ -717,16 +720,17 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
 
     # A strong finding stands alone. A weak one means "nothing a person
     # holds", which a source that could not be read may contradict.
-    weak_counts = bool(weak) and not held and not unjudged
+    weak_counts = bool(weak) and not held and not unjudged and not docs_unread
     if strong or weak_counts:
         res["verdict"] = FLAGGED
         res["evidence"] = strong + (weak if weak_counts else [])
-    elif unjudged or outside:
+    elif unjudged or outside or (docs_unread and not held):
         res["verdict"] = UNJUDGED
     else:
         res["verdict"] = CLEARED
     res["weak_beside_held"] = weak if held else []
     unjudged.extend(outside)
+    unjudged.extend(docs_unread)
     return res
 
 
@@ -812,6 +816,8 @@ def report(results, board_errors, n_boards, verbose):
             lines.append(f"- {r['board']} {r['task']} [{r['status']}] {r['title'][:90]}")
             for h in r["held"]:
                 lines.append(f"    held by a person: {h}")
+            for u in r["unjudged"]:
+                lines.append(f"    not read: {u}")
     return "\n".join(lines)
 
 

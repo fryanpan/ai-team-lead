@@ -317,7 +317,7 @@ The script logs `[skip]` for any registry entry whose `path` doesn't exist on di
 
 - **`claude` command not found in pane:** the inline `zsh -ic` should source `~/.zshrc`. If your `claude` shell function isn't there, or `~/.local/bin` isn't on `PATH`, fix the rc file. Verify with `tmux capture-pane -t <session> -p` after spawn.
 - **Dialog wasn't dismissed:** the auto-accept polls the pane via `tmux capture-pane -p` and sends `Enter` when it sees one of `DIALOG_PATTERNS` (`Resume from summary`, `I am using this for local development`, `Use this and all future MCP servers`, `Enter to confirm`). If a new dialog wording doesn't match, add it to the pattern list. As a workaround: `tmux send-keys -t <session> Enter` manually.
-- **Wrong session resumed:** `claude --continue` resumes the most recent conversation in the cwd. If you accidentally started a fresh session in that cwd at any point, it's now the "most recent." Fix: attach with `tmux a -t <name>`, run `/resume` in-session, pick the right one, exit, and the next respawn will grab it.
+- **Wrong session resumed:** the script resumes the newest interactive conversation that started in the project's folder, or in one of its worktrees, by id. It never uses `--continue`, which can resume another project's conversation after a session `cd`s between folders. To choose a different conversation, use `--at <path> --resume-id <uuid>`. To check a live session, read `sessionId` in `~/.claude/sessions/<pid>.json`: no two running sessions may share one.
 - **tmux session name collision:** `spawn_session_tmux` calls `tmux kill-session -t <name>` before creating, so the spawn is idempotent. If you see "session not found" warnings on first run, that's normal — the kill is best-effort.
 
 ## Common scenarios

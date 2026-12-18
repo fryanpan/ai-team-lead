@@ -16,7 +16,8 @@ project with `respawn: true`, depending on --mode:
     account-switch mode — after a /login, a session keeps the old account's
     MCP connections, RC registration, and startup env until it restarts.
 
-Launches via tmux (`zsh -ic 'claude --continue'`). The interactive zsh shell
+Launches via tmux (`zsh -ic 'claude --resume <id>'`, where <id> is the newest
+conversation that started in that project; see own_conversation). The interactive zsh shell
 sources ~/.zshrc, where the `claude` shell function injects the canonical
 channel + dev-plugin flags. Bare /Users/.../bin/claude does NOT get those
 flags.
@@ -218,10 +219,8 @@ ACCOUNT_DIR: Optional[str] = None
 # settings, but a resumed conversation can keep an older model from its own
 # history, so a restart alone does not move it.
 MODEL: Optional[str] = None
-# --resume-id <uuid>: resume this exact conversation instead of `--continue`.
-# `--continue` picks the most recent transcript in the cwd's project dir, and
-# that dir can hold another project's conversation (measured 2026-11-04: a
-# relaunch came back as a different peer). One --at only.
+# --resume-id <uuid>: resume this exact conversation instead of the one
+# own_conversation() picks. One --at only.
 RESUME_ID: Optional[str] = None
 
 # Lead name in the lead-sandbox config, set by --sandbox. When set, the spawned
@@ -988,7 +987,7 @@ def transcript_dir_for(path: str) -> str:
     # from a symlinked cwd. Without this, has_prior_session would miss every
     # session and we'd fall back to plain `claude` (no --continue).
     real = os.path.realpath(path)
-    encoded = real.replace("/", "-").replace("_", "-").replace(".", "-")
+    encoded = re.sub(r"[^A-Za-z0-9]", "-", real)
     return os.path.join(os.path.expanduser("~"), ".claude", "projects", encoded)
 
 
@@ -1005,8 +1004,8 @@ def resume_id_problem(path: str, resume_id: str) -> Optional[str]:
     transcript = os.path.join(transcript_dir_for(path), resume_id + ".jsonl")
     if not os.path.isfile(transcript):
         return f"no transcript {transcript} for {path}"
-    # The project-dir name is lossy (/, _ and . all become -), so two cwds can
-    # share it. Each transcript line records its real cwd; check that instead.
+    # The project-dir name is lossy (every other character becomes -), so two
+    # cwds can share it. Each transcript line records its real cwd; check that instead.
     want = os.path.realpath(path)
     seen = None
     with open(transcript) as f:
@@ -1020,7 +1019,9 @@ def resume_id_problem(path: str, resume_id: str) -> Optional[str]:
                 break
     if seen is None:
         return f"{transcript} records no cwd, so it cannot be matched to {path}"
-    if seen != want:
+    # A conversation that began in one of this project's own worktrees is still
+    # this project's.
+    if seen != want and not seen.startswith(os.path.join(want, ".claude", "worktrees", "")):
         return f"conversation {resume_id} ran in {seen}, not {want}"
     return None
 
@@ -1029,9 +1030,53 @@ def resume_flag(path: str) -> str:
     """The resume part of the claude command line for a session at `path`."""
     if RESUME_ID:
         return f" --resume {shlex.quote(RESUME_ID)}"
-    if has_prior_session(path) and not wants_fresh(path):
-        return " --continue"
+    if wants_fresh(path):
+        return ""
+    own = own_conversation(path)
+    if own:
+        return f" --resume {shlex.quote(own)}"
+    if has_prior_session(path):
+        print(f"  [note] {path}: no conversation there started in that folder; "
+              f"starting with empty context instead of --continue.")
     return ""
+
+
+def own_conversation(path: str) -> Optional[str]:
+    """Id of the newest interactive conversation that STARTED at `path`.
+
+    Never `--continue`: once a session has `cd`ed into this folder, --continue
+    here can resume THAT session's conversation. Two live sessions then append
+    to one transcript, and each reads the other project's history. Seen
+    2026-09-14, 2026-11-04 and 2026-12-17.
+
+    One-shot `claude -p` runs (entrypoint `sdk-*`) are skipped: they are newer
+    than the real conversation but hold none of the project's work."""
+    transcript_dir = transcript_dir_for(path)
+    if not os.path.isdir(transcript_dir):
+        return None
+    found = []
+    for entry in os.listdir(transcript_dir):
+        stem, ext = os.path.splitext(entry)
+        if ext == ".jsonl" and _UUID_RE.match(stem):
+            full = os.path.join(transcript_dir, entry)
+            found.append((os.path.getmtime(full), stem, full))
+    for _, stem, full in sorted(found, reverse=True):
+        if resume_id_problem(path, stem) is None and not is_one_shot(full):
+            return stem
+    return None
+
+
+def is_one_shot(transcript: str) -> bool:
+    """True if the transcript's first recorded entrypoint is an SDK one."""
+    with open(transcript) as f:
+        for line in f:
+            try:
+                entrypoint = json.loads(line).get("entrypoint")
+            except (ValueError, AttributeError):
+                continue
+            if entrypoint:
+                return str(entrypoint).startswith("sdk")
+    return False
 
 
 def has_prior_session(path: str) -> bool:

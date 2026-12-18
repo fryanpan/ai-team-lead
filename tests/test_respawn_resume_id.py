@@ -1,7 +1,7 @@
 """--resume-id resumes one named conversation instead of `--continue`.
 
-`--continue` takes the newest transcript in the cwd's project dir, and that dir
-can hold another project's conversation. --resume-id must only accept a
+`--continue` can resume another project's conversation, so respawn always names
+one. --resume-id must only accept a
 conversation whose transcript lives in the target cwd's own project dir.
 """
 import importlib.util
@@ -84,9 +84,60 @@ def test_flag_uses_resume_when_set(tmp_path):
     assert respawn.resume_flag(proj) == f" --resume {UUID}"
 
 
-def test_flag_falls_back_to_continue(tmp_path):
+OTHER = "982df71d-fb9c-4e79-86df-c0c63ccd8de8"
+
+
+def test_flag_resumes_own_conversation_by_id(tmp_path):
+    """Never --continue: it can resume a session that cd'ed into this folder."""
     proj = _project(tmp_path, with_transcript=UUID)
-    assert respawn.resume_flag(proj) == " --continue"
+    assert respawn.resume_flag(proj) == f" --resume {UUID}"
+
+
+def _newer(proj, uuid, cwd, **extra):
+    tdir = respawn.transcript_dir_for(proj)
+    full = os.path.join(tdir, uuid + ".jsonl")
+    with open(full, "w") as f:
+        f.write(json.dumps({"type": "user", "cwd": cwd, **extra}) + "\n")
+    old = os.path.join(tdir, UUID + ".jsonl")
+    os.utime(old, (1, 1))
+    return full
+
+
+def test_flag_takes_the_newest_own_conversation(tmp_path):
+    proj = _project(tmp_path, with_transcript=UUID)
+    _newer(proj, OTHER, os.path.realpath(proj), entrypoint="cli")
+    assert respawn.resume_flag(proj) == f" --resume {OTHER}"
+
+
+def test_flag_skips_a_newer_conversation_from_another_project(tmp_path):
+    proj = _project(tmp_path, with_transcript=UUID)
+    _newer(proj, OTHER, str(tmp_path / "dev" / "elsewhere"))
+    assert respawn.resume_flag(proj) == f" --resume {UUID}"
+
+
+def test_flag_skips_a_newer_one_shot_run(tmp_path):
+    proj = _project(tmp_path, with_transcript=UUID)
+    _newer(proj, OTHER, os.path.realpath(proj), entrypoint="sdk-cli")
+    assert respawn.resume_flag(proj) == f" --resume {UUID}"
+
+
+def test_flag_accepts_a_conversation_from_the_projects_own_worktree(tmp_path):
+    proj = _project(tmp_path)
+    cwd = os.path.join(os.path.realpath(proj), ".claude", "worktrees", "x")
+    _write_transcript(respawn.transcript_dir_for(proj), UUID, cwd)
+    assert respawn.resume_flag(proj) == f" --resume {UUID}"
+
+
+def test_flag_empty_when_only_another_projects_conversation_is_there(tmp_path):
+    proj = _project(tmp_path)
+    _write_transcript(respawn.transcript_dir_for(proj), UUID,
+                      str(tmp_path / "dev" / "elsewhere"))
+    assert respawn.resume_flag(proj) == ""
+
+
+def test_transcript_dir_encodes_spaces(tmp_path):
+    got = respawn.transcript_dir_for(str(tmp_path / "My Drive" / "a_b.c"))
+    assert got.endswith("-My-Drive-a-b-c")
 
 
 def test_flag_empty_without_history(tmp_path):

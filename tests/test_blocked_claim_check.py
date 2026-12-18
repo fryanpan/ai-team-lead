@@ -878,3 +878,31 @@ def test_a_held_row_with_a_doc_named_outside_the_claim_stays_cleared():
     assert results[0]["verdict"] == bc.CLEARED
     assert results[0]["unjudged"] == ["the statement names d-ridedoc1 outside the claim sentence; "
                                       "whether it is the blocker is not guessed"]
+
+
+# --- quoted-only claims are still judged; how a quote may be placed ---------------------
+
+def test_a_strong_finding_still_flags_a_quoted_only_claim():
+    p = task("t-pers0001", assignee="Owner", assigneeKind="person")
+    t = task("t-subj0001", after=["t-pers0001"],
+             reviews=[item("r-openitem01", detail="Keep or discard? Nothing waits on this.")],
+             notes=[note('Edited the status comment to "Waiting on the owner".')])
+    r = one([p, t], "t-subj0001")
+    assert r["verdict"] == bc.FLAGGED and r["evidence"]
+    assert QUOTED_ONLY_NOTE in r["unjudged"]
+    assert r["claims"][0] == "block_task: after t-pers0001"
+
+
+@pytest.mark.parametrize("text", [
+    'He wrote (\u201cwe are blocked on t-blkr0001. Please hold.\u201d) Shipped the fix.',
+    'He wrote \u2014\u201cwe are blocked on t-blkr0001. Please hold.\u201d\u2014 Shipped the fix.',
+    'He wrote ("we are blocked on t-blkr0001. Please hold.") Shipped the fix.',
+    'He wrote [_"we are blocked on t-blkr0001. Please hold."_] Shipped the fix.',
+    'He wrote \u2013"we are blocked on t-blkr0001. Please hold."\u2026 Shipped the fix.',
+    'He wrote *"we are blocked on t-blkr0001. Please hold."* Shipped the fix.'])
+def test_a_quote_across_sentences_after_a_bracket_dash_or_emphasis_is_a_quote(text):
+    dep = task("t-blkr0001", "done")
+    t = task("t-subj0001", notes=[note(text)])
+    r = one([dep, t], "t-subj0001")
+    assert r["evidence"] == [] and r["verdict"] == bc.UNJUDGED
+    assert QUOTED_ONLY_NOTE in r["unjudged"] and UNPAIRED_NOTE not in r["unjudged"]

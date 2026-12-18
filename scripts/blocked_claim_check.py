@@ -110,7 +110,9 @@ SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
 
 
 QUOTE_MARK = re.compile("[\"\u201c\u201d]")
-QUOTE_AFTER = ".,;:!?)]}'\u2019-"
+# Where a straight " may sit to open or close a quote across sentences.
+QUOTE_BEFORE = ":([*_\u2014\u2013"
+QUOTE_AFTER = ".,;:!?)]}'\u2019-*_\u2026\u2014\u2013"
 
 
 def _sentences(text):
@@ -136,16 +138,20 @@ def _sentences(text):
             masked[q.start():q.end()] = [True] * (q.end() - q.start())
     left = [m for m in QUOTE_MARK.finditer(text) if not masked[m.start()]]
     def opens(m):
-        return m.start() == 0 or text[m.start() - 1].isspace() or text[m.start() - 1] == ":"
+        return m.start() == 0 or text[m.start() - 1].isspace() or text[m.start() - 1] in QUOTE_BEFORE
 
     def closes(m):
         return m.end() == len(text) or text[m.end()].isspace() or text[m.end()] in QUOTE_AFTER
 
-    # A pair across a sentence break is a quote only if it is placed like one:
-    # two inch marks (6" ... 8") are not.
-    pairs = len(left) % 2 == 0 and all(
-        o.group() + c.group() in ('""', "\u201c\u201d") and opens(o) and closes(c)
-        for o, c in zip(left[::2], left[1::2]))
+    def pair(o, c):
+        # Curly marks carry their direction. A straight pair across a
+        # sentence break is a quote only if it is placed like one: two inch
+        # marks (6" ... 8") are not.
+        if o.group() + c.group() == "\u201c\u201d":
+            return True
+        return o.group() + c.group() == '""' and opens(o) and closes(c)
+
+    pairs = len(left) % 2 == 0 and all(pair(o, c) for o, c in zip(left[::2], left[1::2]))
     unpaired = None
     if pairs:
         for o, c in zip(left[::2], left[1::2]):
@@ -752,9 +758,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     # A strong finding stands alone. A weak one means "nothing a person
     # holds", which a source that could not be read may contradict.
     weak_counts = bool(weak) and not held and not unjudged and not docs_unread
-    if quoted_only:
-        res["verdict"] = UNJUDGED
-    elif strong or weak_counts:
+    if strong or weak_counts:
         res["verdict"] = FLAGGED
         res["evidence"] = strong + (weak if weak_counts else [])
     elif unjudged or outside or (docs_unread and not held):

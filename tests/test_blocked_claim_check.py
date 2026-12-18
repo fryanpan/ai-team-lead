@@ -1145,3 +1145,38 @@ def test_a_goal_missing_from_the_boards_goal_list_is_could_not_judge():
     r = one(rows, "t-subj0001", goals={WS: {"g-other00001": {"status": "todo"}}})
     assert r["verdict"] == bc.UNJUDGED
     assert any("g-gone000001 is not in the board's goal list" in u for u in r["unjudged"])
+
+
+@pytest.mark.parametrize("what", ["CI on the user flow to finish", "a service that will notify you when green",
+                                  "the owner of the repo to merge its release bot"])
+def test_ordinary_words_for_a_person_are_not_an_ask(what):
+    rows = [task("t-subj0001", "in-progress", externalWait=wait(what))]
+    assert one(rows, "t-subj0001")["verdict"] == bc.CLEARED
+
+
+def test_an_item_saying_nothing_waits_beside_a_held_pr_is_only_a_note():
+    t = task("t-subj0001", reviews=[item("r-note00001", detail="Nothing waits on this.")],
+             notes=[note("Blocked on PR #12 and r-note00001.")])
+    r = one([t], "t-subj0001", prs={("owner/repo", 12): {"state": "OPEN"}})
+    assert r["verdict"] == bc.CLEARED
+    assert any("nothing waits on it" in w for w in r["weak_beside_held"])
+
+
+def test_a_plural_pr_list_takes_a_bare_number_after_a_hashed_one():
+    t = task("t-subj0001", notes=[note("Blocked on PRs #7, 8.")])
+    _, _, src = judge_all([t], prs={("owner/repo", 7): {"state": "OPEN"}, ("owner/repo", 8): {"state": "OPEN"}})
+    assert sorted(src.pr_calls) == [("owner/repo", 7), ("owner/repo", 8)]
+
+
+def test_a_note_under_a_paused_goal_still_prints_on_a_held_row():
+    t = task("t-subj0001", goal="g-paused0001",
+             reviews=[item("r-openitem01", detail="Declining will not block deploy.")],
+             notes=[note("Blocked on r-openitem01.")])
+    r = one([t], "t-subj0001", goals=PAUSED)
+    assert r["weak_beside_held"] == ["open item r-openitem01 says in its own text that it will not block"]
+
+
+def test_a_wait_on_a_persons_next_use_of_the_product_asks_nothing():
+    rows = [task("t-subj0001", "in-progress",
+                 externalWait=wait("Bryan's next solo huddle on prod, after the deploy; then I read its notes"))]
+    assert one(rows, "t-subj0001")["verdict"] == bc.CLEARED

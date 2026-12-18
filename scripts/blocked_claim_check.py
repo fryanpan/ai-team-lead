@@ -90,7 +90,7 @@ PR_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 # Only "PR #n" or "pull request #n": a bare #n is as often an issue or a step.
 PR_REF = re.compile(r"\b(?:PRs?|pull requests?)\s*#?(\d+)\b", re.I)
 # "PRs #7 and #8", "PRs 7, 8", "#3/#4". A number after the first needs "#" or
-# "PR", unless the list began with bare numbers right after "PRs": otherwise
+# "PR", unless the list is plural ("PRs #7, 8"): otherwise
 # "PR #41 and 3 follow-up fixes" would name PR 3.
 PR_HEAD = re.compile(r"\b(PRs?|pull requests?)\s*(#?)(\d+)\b", re.I)
 PR_NEXT = re.compile(r"\s*(?:,|/|&|and|or)\s*(#|PRs?\s*#?)?(\d+)\b", re.I)
@@ -123,7 +123,12 @@ ASKS_PERSON = re.compile(
 
 PERSON_MENTION = re.compile(rf"\b{PERSON}\b(?![/\w-])(?:['\u2019]s)?", re.I)
 # A person's ordinary use of the product, directly after the name.
-USAGE_AFTER = re.compile(r"\W*(?:mak(?:e|es|ing)|us(?:e|es|ing)|open(?:s|ing)?|visit(?:s|ing)?)\b", re.I)
+USAGE_AFTER = re.compile(
+    r"\W*(?:(?:mak(?:e|es|ing)|us(?:e|es|ing)|open(?:s|ing)?|visit(?:s|ing)?)\b"
+    r"|(?<=s)\s*(?:next|own|first|second)\s+\w+\s+(?:session|huddle|run|visit|use)\b)", re.I)
+
+
+PERSON_TO_ACT = re.compile(r"\s*(?:to\b|$|[,.;:)])", re.I)
 
 
 def asks_person(text):
@@ -135,7 +140,16 @@ def asks_person(text):
     text = text or ""
     if ASKS_PERSON.search(text):
         return True
-    return any(not USAGE_AFTER.match(text, m.end()) for m in PERSON_MENTION.finditer(text))
+    for m in PERSON_MENTION.finditer(text):
+        if USAGE_AFTER.match(text, m.end()):
+            continue
+        if m.group(0).lower().startswith("bryan"):
+            return True
+        # "the user flow" and "notify you when" name no ask: the other names
+        # ask only when nothing follows them, or "to" does.
+        if PERSON_TO_ACT.match(text, m.end()):
+            return True
+    return False
 
 
 # A goal row's status "triage" is how the board marks a goal as paused: its
@@ -511,7 +525,7 @@ def pr_refs(text, repos):
     nums = []
     for m in PR_HEAD.finditer(stripped):
         nums.append(m.group(3))
-        bare_ok = m.group(1).lower() in ("prs", "pull requests") and not m.group(2)
+        bare_ok = m.group(1).lower() in ("prs", "pull requests")
         pos = m.end()
         while True:
             nxt = PR_NEXT.match(stripped, pos)
@@ -579,9 +593,10 @@ def find_claim(task, threads, now):
 def judge(task, ws, index, sources, repos, now, threads, threads_error):
     """Return a result dict, or None when the task makes no blocked claim.
 
-    Two kinds of finding against a claim. STRONG: the named blocker is already
-    gone (answered, withdrawn, merged, done) or a person is waiting on the
-    agent; any one flags the task. WEAK: the blocker is not something a person
+    Two kinds of finding against a claim. STRONG: either `stale` (the named
+    blocker is already gone: answered, withdrawn, merged, done, or an item
+    saying nothing waits on it) or `waiting` (a person is waiting on the
+    agent); any one flags the task. A paused goal sets aside only `stale`. WEAK: the blocker is not something a person
     holds (agent work, CI, nothing named); these flag only when no named
     blocker is held by a person, because an agent-work edge beside an open ask
     to a person is the plan's order, not a false claim.
@@ -612,7 +627,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
 
     # `stale`: the blocker is already gone. `waiting`: a person waits on the
     # agent. A paused goal sets aside only the first kind.
-    stale, waiting, weak = [], [], []
+    stale, waiting, weak, nothing_waits = [], [], [], []
     held, unjudged = res["held"], res["unjudged"]
     # Reasons the claim is not false that no person holds: ordering inside the
     # agents' own queue, a paused goal, a wait on a peer, CI or an outside party.
@@ -708,7 +723,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
             waiting.append(f"open item {item['id']}: a person asked for more {fmt_ts(q.get('ts'))} "
                           f"(\"{str(q.get('text') or '')[:60]}\") and the agent has not answered since")
         elif NOTHING_WAITS.search((item.get("review") or {}).get("detail") or ""):
-            stale.append(f"open item {item['id']} says in its own text that nothing waits on it")
+            nothing_waits.append(f"open item {item['id']} says in its own text that nothing waits on it")
         else:
             held.append(label)
         check_item_parts(item, weak.append)
@@ -823,6 +838,10 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         if doc not in named_docs:
             docs_unread.append(f"links a doc; pending suggestions not read ({doc})")
 
+    # An item that says nothing waits on it holds nothing. Beside another
+    # held blocker it is only a note; alone, it shows the claim is stale.
+    (weak if held else stale).extend(nothing_waits)
+
     # 6. A paused goal holds every task under it.
     goal = task.get("goal")
     paused = False
@@ -876,15 +895,16 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         res["set_aside"] = list(stale)
         backed.extend(f"finding set aside while the goal is paused: {e}" for e in stale)
         strong = waiting
-        weak = []
+        weak_for_verdict = []
         paused_applies = True
     else:
         strong = stale + waiting
+        weak_for_verdict = weak
         paused_applies = False
-    weak_counts = bool(weak) and not held and not rowbacked and not unjudged and not docs_unread
+    weak_counts = bool(weak_for_verdict) and not held and not rowbacked and not unjudged and not docs_unread
     if strong or weak_counts:
         res["verdict"] = FLAGGED
-        res["evidence"] = strong + (weak if weak_counts else [])
+        res["evidence"] = strong + (weak_for_verdict if weak_counts else [])
     elif paused_applies:
         res["verdict"] = CLEARED
     elif unjudged or outside or (docs_unread and not held and not backed):

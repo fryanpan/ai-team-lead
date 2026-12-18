@@ -90,17 +90,24 @@ PR_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 # Only "PR #n" or "pull request #n": a bare #n is as often an issue or a step.
 PR_REF = re.compile(r"\b(?:PRs?|pull requests?)\s*#?(\d+)\b", re.I)
 # "PRs #7 and #8", "PRs 7, 8", "#3/#4". A number after the first needs "#" or
-# "PR", unless the list is plural ("PRs #7, 8"): otherwise
+# "PR", unless no noun follows it: otherwise
 # "PR #41 and 3 follow-up fixes" would name PR 3.
 PR_HEAD = re.compile(r"\b(PRs?|pull requests?)\s*(#?)(\d+)\b", re.I)
+# A bare number followed by a noun ("3 follow-up fixes") is a count, not a PR.
+PR_NOUN = re.compile(
+    r"\s+(?:follow-?ups?|fix(?:es)?|issues?|tasks?|tickets?|items?|steps?|times?|more|other|further"
+    r"|small|new|extra|additional|minor|major|\w+-\w+|(?:failures?|tests?|bugs?|commits?|files?"
+    r"|lines?|checks?|reviews?|comments?))\b", re.I)
 PR_NEXT = re.compile(r"\s*(?:,|/|&|and|or)\s*(#|PRs?\s*#?)?(\d+)\b", re.I)
 
 # An open item whose own text says nothing waits on it cannot be a blocker.
 # Plain: the item holds nothing. Soft: it says a choice will not block, which
 # can still leave a person to answer, so it is only noted.
-NOTHING_WAITS = re.compile(r"\bnothing (?:else )?waits on (?:this|it)\b|\bblocks nothing\b", re.I)
+# "Nothing else waits on it" usually means one thing does, so it is only a note.
+NOTHING_WAITS = re.compile(r"\bnothing waits on (?:this|it)\b|\bblocks nothing\b", re.I)
 SAYS_NONBLOCKING = re.compile(
-    r"\b(?:does not|doesn't|won't|will not) block\b|\bnot blocking\b", re.I)
+    r"\bnothing else waits on (?:this|it)\b"
+    r"|\b(?:does not|doesn't|won't|will not) block\b|\bnot blocking\b", re.I)
 # An option that splits the work so the agent does a part first ("prep, you
 # upload"). It needs both halves in one option: an agent part and a person
 # part. Heuristic: the evidence line says so.
@@ -126,16 +133,21 @@ PERSON_MENTION = re.compile(rf"\b{PERSON}\b(?![/\w-])(?:['\u2019]s)?", re.I)
 USAGE_AFTER = re.compile(
     r"\W*(?:(?:mak(?:e|es|ing)|us(?:e|es|ing)|open(?:s|ing)?|visit(?:s|ing)?)\b"
     r"|(?<=s)\s*(?:next|own|first|second)\s+\w+\s+(?:session|huddle|run|visit|use)\b)", re.I)
-
-
+# Where a name is the object of a wait: it opens its clause, or follows a
+# word that waits ("waiting on", "until", "needs").
+CLAUSE_START = re.compile(r"(?:^|[,;:(]|\b(?:and|or|then)\b)\W*$", re.I)
+WAIT_OBJECT = re.compile(
+    r"\b(?:wait(?:s|ing)?|awaiting|blocked|stuck|pending|until|needs?|requires?)\s+(?:on\s+|for\s+)?$", re.I)
 PERSON_TO_ACT = re.compile(r"\s*(?:to\b|$|[,.;:)])", re.I)
 
 
 def asks_person(text):
     """Whether the text asks a person (Bryan, the owner, the user, you) to act.
 
-    A person named in a wait is asked, unless every mention is followed at
-    once by a usage verb ("Bryan using the map") and no ask verb is near.
+    The person must be the object of the wait: named first in the wait, or
+    right after a word that waits. A passing mention ("CI on Bryan's PR",
+    "a reply to Bryan's email", "which Bryan moved up") asks nothing, and
+    neither does a person's ordinary use ("Bryan using the map").
     """
     text = text or ""
     if ASKS_PERSON.search(text):
@@ -143,11 +155,13 @@ def asks_person(text):
     for m in PERSON_MENTION.finditer(text):
         if USAGE_AFTER.match(text, m.end()):
             continue
-        if m.group(0).lower().startswith("bryan"):
+        before = text[:m.start()]
+        is_bryan = m.group(0).lower().startswith("bryan")
+        if WAIT_OBJECT.search(before):
             return True
-        # "the user flow" and "notify you when" name no ask: the other names
-        # ask only when nothing follows them, or "to" does.
-        if PERSON_TO_ACT.match(text, m.end()):
+        # "the owner of the repo" and "the user flow" name no ask: a name
+        # other than Bryan's asks only when nothing follows it, or "to" does.
+        if CLAUSE_START.search(before) and (is_bryan or PERSON_TO_ACT.match(text, m.end())):
             return True
     return False
 
@@ -252,7 +266,7 @@ CLAIM_STATUSES = ("todo", "in-progress")
 
 def reaches_person(dep, index, now, depth=0):
     """Whether an open blocker task is held by a person, directly or one link down."""
-    if is_person_task(dep) or any(review_open(r) for r in dep.get("reviews") or []):
+    if is_person_task(dep) or any(item_holds(r) for r in dep.get("reviews") or []):
         return True
     if depth >= 1:
         return False
@@ -415,6 +429,11 @@ def review_open(item):
     return not item.get("answer") and not (item.get("review") or {}).get("withdrawnAt")
 
 
+def item_holds(item):
+    """An open item whose own text does not say nothing waits on it."""
+    return review_open(item) and not NOTHING_WAITS.search((item.get("review") or {}).get("detail") or "")
+
+
 def is_person_task(t):
     return (t.get("assigneeKind") == "person"
             or str(t.get("assignee") or "").strip().lower() == "human")
@@ -525,11 +544,10 @@ def pr_refs(text, repos):
     nums = []
     for m in PR_HEAD.finditer(stripped):
         nums.append(m.group(3))
-        bare_ok = m.group(1).lower() in ("prs", "pull requests")
         pos = m.end()
         while True:
             nxt = PR_NEXT.match(stripped, pos)
-            if not nxt or not (nxt.group(1) or bare_ok):
+            if not nxt or not (nxt.group(1) or not PR_NOUN.match(stripped, nxt.end())):
                 break
             nums.append(nxt.group(2))
             pos = nxt.end()
@@ -628,6 +646,9 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     # `stale`: the blocker is already gone. `waiting`: a person waits on the
     # agent. A paused goal sets aside only the first kind.
     stale, waiting, weak, nothing_waits = [], [], [], []
+    # Wording doubts: unjudged entries that come from not guessing at text, not
+    # from a read that failed. A paused goal does not give way to these.
+    doubts = []
     held, unjudged = res["held"], res["unjudged"]
     # Reasons the claim is not false that no person holds: ordering inside the
     # agents' own queue, a paused goal, a wait on a peer, CI or an outside party.
@@ -639,12 +660,14 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         unjudged.append(f"after edge to task {a}, which is on no board read")
     quoted_only = bool(claim) and claim[0] == "quoted statement"
     if quoted_only:
-        unjudged.append("the claim is only in quoted text; whether it is the agent's own "
-                        "claim is not guessed")
+        doubts.append("the claim is only in quoted text; whether it is the agent's own "
+                      "claim is not guessed")
+        unjudged.append(doubts[-1])
     if claim and claim[0] == "statement" and quote_unpaired(claim[3]):
         # Judged anyway: a strong finding stands whether or not it is quoted.
-        unjudged.append("a quote mark in the claim sentence does not close in that "
-                        "sentence; whether the claim is quoted is not guessed")
+        doubts.append("a quote mark in the claim sentence does not close in that "
+                      "sentence; whether the claim is quoted is not guessed")
+        unjudged.append(doubts[-1])
     claim_ts = claim[1] if claim else 0
     text, whole = "", ""
     if claim:
@@ -702,7 +725,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
             raise got
         return got
 
-    def hold_item(item, label, owner):
+    def hold_item(item, label, owner, named=False):
         """Count an open item as held, unless a person's question on it is unanswered."""
         q = pending_question(item)
         if q:
@@ -723,7 +746,8 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
             waiting.append(f"open item {item['id']}: a person asked for more {fmt_ts(q.get('ts'))} "
                           f"(\"{str(q.get('text') or '')[:60]}\") and the agent has not answered since")
         elif NOTHING_WAITS.search((item.get("review") or {}).get("detail") or ""):
-            nothing_waits.append(f"open item {item['id']} says in its own text that nothing waits on it")
+            (stale if named else nothing_waits).append(
+                f"open item {item['id']} says in its own text that nothing waits on it")
         else:
             held.append(label)
         check_item_parts(item, weak.append)
@@ -741,7 +765,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         elif is_person_task(dep):
             held.append(f"task {tid} is open and assigned to a person ({dep.get('assignee')})")
         else:
-            dep_items = [r for r in dep.get("reviews") or [] if review_open(r)]
+            dep_items = [r for r in dep.get("reviews") or [] if item_holds(r)]
             dep_wait = dep.get("externalWait")
             if dep_items:
                 for r in dep_items:
@@ -775,7 +799,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
                           f"{ans.get('by', '?')} (\"{str(ans.get('text', ''))[:60]}\"), {when} the claim")
         else:
             hold_item(item, f"open item {rid}: {(item.get('review') or {}).get('headline', '')[:80]}",
-                      hit[1])
+                      hit[1], named=True)
     own_open = [r for r in own if review_open(r)]
     if not named_items:
         for r in own_open:
@@ -786,8 +810,9 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     #    elsewhere in a note is usually finished work, not the blocker).
     for repo, n in pr_refs(text, repos):
         if repo is None:
-            unjudged.append(f"names PR #{n}, but the board maps to {len(repos)} repos, "
-                            "so the repo is unknown")
+            doubts.append(f"names PR #{n}, but the board maps to {len(repos)} repos, "
+                          "so the repo is unknown")
+            unjudged.append(doubts[-1])
             continue
         try:
             pr = sources.pr(repo, n)
@@ -887,20 +912,32 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     # that explains one blocker (an ordering edge) does not hide a weak
     # finding about another; backing of the whole row does.
     # The pause is applied only when every source was read: an unread one
-    # could hold a finding the pause would hide.
-    if paused and not unjudged and not outside:
+    # could hold a finding the pause would hide. A wording doubt is not a
+    # failed read, so it stays a note on the cleared row.
+    failed = [u for u in unjudged if u not in doubts]
+    paused_applies = paused and not failed
+    if paused_applies:
         # The pause is why the work does not move, whatever blocker the claim
         # names. It does not answer a person who is waiting on the agent.
         backed.append(f"goal {goal} is paused")
         res["set_aside"] = list(stale)
         backed.extend(f"finding set aside while the goal is paused: {e}" for e in stale)
+        notes = [f"not guessed (the pause still applies): {d}" for d in doubts + outside]
+        backed.extend(notes)
+        unjudged[:] = []
+        outside = []
         strong = waiting
         weak_for_verdict = []
-        paused_applies = True
+    elif paused:
+        # A failed read could hide a finding the pause does not cover: say so.
+        # Only a person waiting on the agent flags.
+        unjudged.extend(f"goal {goal} is paused, but a source could not be read, so this finding "
+                        f"is neither set aside nor flagged: {e}" for e in stale)
+        strong = waiting
+        weak_for_verdict = []
     else:
         strong = stale + waiting
         weak_for_verdict = weak
-        paused_applies = False
     weak_counts = bool(weak_for_verdict) and not held and not rowbacked and not unjudged and not docs_unread
     if strong or weak_counts:
         res["verdict"] = FLAGGED
@@ -998,6 +1035,8 @@ def report(results, board_errors, n_boards, verbose):
                 lines.append(f"    held by a person: {h}")
             for w in r.get("weak_beside_held", []):
                 lines.append(f"    note: {w}")
+            for e in r.get("set_aside", []):
+                lines.append(f"    set aside by the paused goal: {e}")
             for u in r["unjudged"]:
                 lines.append(f"    also could not judge: {u}")
     aside = [r for r in by[CLEARED] if r.get("set_aside")]

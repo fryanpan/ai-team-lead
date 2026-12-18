@@ -112,17 +112,46 @@ SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
 QUOTE_MARK = re.compile("[\"\u201c\u201d]")
 
 
-def _claiming(text):
-    """The sentences that make the claim, with the quotes that close inside
-    each sentence removed. A quote is only stripped within its sentence: a
-    stray mark (6" proof) must not pair with one in a later sentence and
-    delete the claim between them."""
+def _sentences(text):
+    """Each sentence of `text` as (unquoted text, whether a quote mark in it
+    is unpaired), quotes found on the whole text.
+
+    A quote that closes inside its sentence is removed there first, so a lone
+    mark (6" proof) cannot pair with a quote in another sentence. The marks
+    left over are paired in order across sentence breaks; the text inside
+    each pair is removed, from every sentence it covers. If they do not pair
+    (an odd count, or a curly close before its open), no pairing is guessed:
+    each sentence from the first leftover mark to the last is unpaired.
+    """
+    text = text or ""
+    spans, pos = [], 0
+    for m in SENTENCE.finditer(text):
+        spans.append((pos, m.start()))
+        pos = m.end()
+    spans.append((pos, len(text)))
+    masked = [False] * len(text)
+    for a, b in spans:
+        for q in QUOTED.finditer(text, a, b):
+            masked[q.start():q.end()] = [True] * (q.end() - q.start())
+    left = [m for m in QUOTE_MARK.finditer(text) if not masked[m.start()]]
+    pairs = len(left) % 2 == 0 and all(
+        o.group() + c.group() in ('""', "\u201c\u201d") for o, c in zip(left[::2], left[1::2]))
+    unpaired = None
+    if pairs:
+        for o, c in zip(left[::2], left[1::2]):
+            masked[o.start():c.end()] = [True] * (c.end() - o.start())
+    elif left:
+        unpaired = (left[0].start(), left[-1].end())
     out = []
-    for sentence in SENTENCE.split(text or ""):
-        unquoted = QUOTED.sub(" ", sentence)
-        if CLAIM.search(strip_negations(unquoted)):
-            out.append(unquoted)
+    for a, b in spans:
+        unquoted = "".join(" " if masked[i] else text[i] for i in range(a, b))
+        out.append((unquoted, unpaired is not None and a < unpaired[1] and unpaired[0] < b))
     return out
+
+
+def _claiming(text):
+    """The claim sentences, unquoted, as (sentence, whether a quote mark in it is unpaired)."""
+    return [(u, odd) for u, odd in _sentences(text) if CLAIM.search(strip_negations(u))]
 
 
 def claim_sentences(text):
@@ -131,14 +160,14 @@ def claim_sentences(text):
     A blocker is named in the sentence that claims the block. Other sentences
     mention finished work ("PR #16 merged"), which is not the blocker.
     """
-    return " ".join(_claiming(text))
+    return " ".join(u for u, _ in _claiming(text))
 
 
 def quote_unpaired(text):
-    """Whether a claim sentence keeps a quote mark that does not close in it.
-    The claim may be inside a quote that spans sentences, or the mark may be
-    an inch mark; which one is not guessed."""
-    return any(QUOTE_MARK.search(s) for s in _claiming(text))
+    """Whether a claim sentence has a quote mark that pairs with nothing.
+    The claim may be inside a quote, or the mark may be an inch mark; which
+    one is not guessed."""
+    return any(odd for _, odd in _claiming(text))
 
 
 # Triage means nobody has agreed the row is work yet, and a row parked there
@@ -160,7 +189,7 @@ def reaches_person(dep, index, now, depth=0):
 def is_claim(text, status):
     """Whether any one sentence makes the claim. Per sentence, so the patterns
     anchored at ^ match a claim that opens a later sentence."""
-    for sentence in _claiming(text):
+    for sentence, _ in _claiming(text):
         if status != "in-progress" or SELF_CLAIM.search(strip_negations(sentence)):
             return True
     return False
@@ -477,14 +506,6 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     missing_after = [a for a in after if a not in index.task]
     open_after = [a for a in after if a in index.task and is_open_task(index.task[a])]
     claim = find_claim(task, threads, now)
-    if claim and claim[0] == "statement" and quote_unpaired(claim[3]):
-        res["claims"].append(f"statement ({claim[2]}, {fmt_ts(claim[1])}): "
-                             f"{' '.join(claim[3].split())[:240]}")
-        res["unjudged"].append("a quote mark in the claim sentence does not close in that "
-                               "sentence; whether the claim is quoted is not guessed")
-        res["verdict"] = UNJUDGED
-        res["weak_beside_held"] = []
-        return res
     # An edge onto agent work, with nothing said, is a plan's order: the board
     # draws the row blocked, but nobody claimed a person holds it up. An edge
     # onto a task no board shows could be either, so it is judged.
@@ -497,6 +518,10 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         res["claims"].append(f"block_task: after {', '.join(open_after + missing_after)}")
     for a in missing_after:
         unjudged.append(f"after edge to task {a}, which is on no board read")
+    if claim and claim[0] == "statement" and quote_unpaired(claim[3]):
+        # Judged anyway: a strong finding stands whether or not it is quoted.
+        unjudged.append("a quote mark in the claim sentence does not close in that "
+                        "sentence; whether the claim is quoted is not guessed")
     claim_ts = claim[1] if claim else 0
     text, whole = "", ""
     if claim:
@@ -669,9 +694,14 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     # 5. Docs the claim names. A suggested edit an agent made waits on a
     #    person, but the server's suggestions route binds the doc, and a bind
     #    can write a stale copy over the file on disk. So no doc is read, and
-    #    a named doc is not judged. Linked docs are not read either.
-    for doc in ids(DOC_ID):
+    #    a named or linked doc is not judged.
+    named_docs = ids(DOC_ID)
+    for doc in named_docs:
         unjudged.append(f"names a doc; pending suggestions not read ({doc})")
+    for doc in dict.fromkeys(ln.get("docId") for ln in task.get("links") or []
+                             if ln.get("kind") == "doc" and ln.get("docId")):
+        if doc not in named_docs:
+            unjudged.append(f"links a doc; pending suggestions not read ({doc})")
 
     # 6. Nothing a person holds.
     if not held and not strong and not weak and not unjudged and not outside:

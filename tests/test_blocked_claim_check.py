@@ -644,7 +644,8 @@ def test_a_linked_doc_is_not_read():
     t = task("t-subj0001", links=[{"kind": "doc", "docId": "d-ridedoc1"}],
              notes=[note("Waiting on the owner's review.")])
     results, _ = bc.run([WS], NoDocReads({WS: [t]}), NOW, {WS: []})
-    assert results[0]["verdict"] == bc.FLAGGED
+    assert results[0]["verdict"] == bc.UNJUDGED
+    assert results[0]["unjudged"] == ["links a doc; pending suggestions not read (d-ridedoc1)"]
     assert not hasattr(bc.Sources, "suggestions")
 
 
@@ -654,8 +655,24 @@ UNPAIRED_NOTE = ("a quote mark in the claim sentence does not close in that sent
                  "whether the claim is quoted is not guessed")
 
 
-def test_a_quoted_claim_that_spans_sentences_is_could_not_judge():
+def test_a_quoted_claim_that_spans_sentences_is_not_a_claim():
     t = task("t-subj0001", notes=[note('He wrote "we are blocked on the vendor. Please hold." Shipped the fix.')])
+    assert one([t], "t-subj0001") is None
+
+
+def test_a_claim_in_the_middle_of_a_quote_over_three_sentences_is_not_a_claim():
+    t = task("t-subj0001", notes=[note('Bryan wrote "Done. Blocked on the vendor. Will retry." Moving on.')])
+    assert one([t], "t-subj0001") is None
+
+
+def test_text_outside_a_quote_that_spans_sentences_is_still_read():
+    t = task("t-subj0001", notes=[note('Blocked on the owner, who wrote "ok. Go ahead." today.')])
+    r = one([t], "t-subj0001")
+    assert r is not None and r["verdict"] == bc.FLAGGED
+
+
+def test_a_claim_sentence_inside_an_unclosed_quote_is_could_not_judge():
+    t = task("t-subj0001", notes=[note('He wrote "we are blocked on the vendor. Shipped the fix.')])
     r = one([t], "t-subj0001")
     assert r["verdict"] == bc.UNJUDGED and r["unjudged"] == [UNPAIRED_NOTE]
 
@@ -751,7 +768,10 @@ def test_a_quoted_passage_that_spans_sentences_names_no_blocker():
     t = task("t-subj0001", notes=[note('Waiting on the owner. He said "we are blocked on t-blkr0001. Odd." today.')])
     r = one([dep, t], "t-subj0001")
     assert not any("t-blkr0001 is done" in e for e in r["evidence"])
-    assert r["verdict"] == bc.UNJUDGED and r["unjudged"] == [UNPAIRED_NOTE]
+    # Quoted, so not in the claim sentence; whether it is the blocker is not guessed.
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["unjudged"] == ["the statement names t-blkr0001 outside the claim sentence; "
+                             "whether it is the blocker is not guessed"]
 
 
 # --- review round 5 ----------------------------------------------------------------------
@@ -780,3 +800,20 @@ def test_a_question_whose_thread_was_not_read_is_could_not_judge():
     assert r["verdict"] == bc.UNJUDGED
     assert r["unjudged"] == ["item r-openitem01: the person's question is on thread th9, "
                              "which is not among the threads read"]
+
+
+def test_an_unclosed_quote_mark_does_not_hide_a_strong_finding():
+    dep = task("t-blkr0001", "done")
+    t = task("t-subj0001", notes=[note('Blocked on t-blkr0001, the 6" proof.')])
+    r = one([dep, t], "t-subj0001")
+    assert r["verdict"] == bc.FLAGGED
+    assert r["evidence"] == ["named blocker task t-blkr0001 is done"]
+    assert r["unjudged"] == [UNPAIRED_NOTE]
+
+
+def test_an_unclosed_quote_mark_keeps_the_block_task_edges_in_the_claims():
+    dep = task("t-blkr0001", assignee="Owner", assigneeKind="person")
+    t = task("t-subj0001", after=["t-blkr0001"], notes=[note('Blocked on the 6" proof.')])
+    r = one([dep, t], "t-subj0001")
+    assert r["claims"][0] == "block_task: after t-blkr0001"
+    assert r["verdict"] == bc.UNJUDGED and r["unjudged"] == [UNPAIRED_NOTE]

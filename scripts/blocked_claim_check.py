@@ -85,6 +85,9 @@ TASK_ID = re.compile(r"(?<![\w-])t-(?=[A-Za-z0-9_-]*[A-Z0-9])[A-Za-z0-9_-]{8,}(?
 PR_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 # Only "PR #n" or "pull request #n": a bare #n is as often an issue or a step.
 PR_REF = re.compile(r"\b(?:PRs?|pull requests?)\s*#?(\d+)\b", re.I)
+# The rest of a list after the first number: "PRs #7 and #8", "PRs 7, 8", "#3/#4".
+PR_LIST = re.compile(
+    r"\b(?:PRs?|pull requests?)\s*#?\d+\b((?:\s*(?:,|/|&|and|or)\s*(?:#|PRs?\s*#?)?\d+\b)*)", re.I)
 
 # An open item whose own text says nothing waits on it cannot be a blocker.
 SAYS_NONBLOCKING = re.compile(
@@ -96,6 +99,28 @@ SAYS_NONBLOCKING = re.compile(
 AGENT_PART = re.compile(
     r"\bprep\b|\bI(?:'ll| will)? (?:prep|prepare|draft|build|stage|write|do)\b", re.I)
 PERSON_PART = re.compile(r"\byou (?:upload|send|post|click|press|run|sign)\b", re.I)
+
+
+# A claim that waits on a person to act: the person's name, then an action word
+# within a few words ("Bryan's review", "Bryan to approve"), or the action then
+# "by"/"from" the person ("a reply from Bryan"). Waiting on a person's ordinary
+# use ("Bryan making 10 requests") names no action and is not an ask.
+PERSON = r"(?:Bryan|Owner|the owner|the user|you)"
+ACTION = (r"(?:review|check|test|decid|decision|approv|answer|repl(?:y|ie)|pick|sign|send)\w*")
+ASKS_PERSON = re.compile(
+    rf"\b{PERSON}(?:['\u2019]s)?\b(?:\W+\w+){{0,5}}?\W+{ACTION}\b"
+    rf"|\b{ACTION}(?:\W+\w+){{0,3}}?\W+(?:by|from)\s+{PERSON}\b",
+    re.I)
+
+
+def asks_person(text):
+    """Whether the text asks a person (Bryan or the owner) to act."""
+    return bool(ASKS_PERSON.search(text or ""))
+
+
+# A goal row's status "triage" is how the board marks a goal as paused: its
+# work is proposed, not scheduled. Read from GET /workspaces/<ws>?format=json.
+PAUSED_GOAL_STATUSES = ("triage",)
 
 
 QUOTED = re.compile(r"\"[^\"\n]{0,200}\"|\u201c[^\u201d\n]{0,200}\u201d")
@@ -294,6 +319,14 @@ class Sources:
             raise SourceError(f"board {ws}: no tasks list in the answer")
         return d["tasks"]
 
+    def goals(self, ws):
+        """Goal id -> its summary row (status, archivedAt), from the board read."""
+        d = self._get(f"/workspaces/{ws}?format=json")
+        rows = d.get("goalSummary") if isinstance(d, dict) else None
+        if not isinstance(rows, list):
+            raise SourceError(f"board {ws}: no goalSummary in the answer")
+        return {g["id"]: g for g in rows if isinstance(g, dict) and g.get("id")}
+
     def threads(self, ws, task_id):
         doc = urllib.parse.quote("task:" + task_id, safe="")
         # The body doc is created on first write, so a task nobody has
@@ -455,7 +488,11 @@ def pr_refs(text, repos):
     """[(repo or None, number)]. "PR #n" is resolved only when the board has one repo."""
     refs = [(r, int(n)) for r, n in PR_URL.findall(text)]
     stripped = PR_URL.sub(" ", text)
-    for num in PR_REF.findall(stripped):
+    nums = []
+    for m in PR_LIST.finditer(stripped):
+        nums.append(re.search(r"\d+", m.group(0)).group(0))
+        nums.extend(re.findall(r"\d+", m.group(1)))
+    for num in nums:
         n = int(num)
         refs.append((repos[0] if len(repos) == 1 else None, n))
     seen, out = set(), []
@@ -475,6 +512,8 @@ class Index:
         self.boards = list(boards)
         self.board_of = {}
         self.threads = {}  # task id -> threads, fetched on demand
+        self.goals = {}  # board id -> {goal id -> summary row}
+        self.goal_errors = {}  # board id -> why its goals could not be read
         self.task = {}
         self.review = {}
         for ws, rows in boards.items():
@@ -524,7 +563,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         return None
     res = {"board": ws, "task": task["id"], "title": task.get("title", ""),
            "status": task.get("status"), "assignee": task.get("assignee", ""),
-           "claims": [], "evidence": [], "held": [], "unjudged": []}
+           "claims": [], "evidence": [], "held": [], "backed": [], "unjudged": []}
     if threads_error:
         # The latest statement may be in the threads, so no claim can be
         # judged, or ruled out, without them.
@@ -544,6 +583,9 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         return None
 
     strong, weak, held, unjudged = [], [], res["held"], res["unjudged"]
+    # Reasons the claim is not false that no person holds: ordering inside the
+    # agents' own queue, a paused goal, a wait on a peer, CI or an outside party.
+    backed = res["backed"]
     if open_after or missing_after:
         res["claims"].append(f"block_task: after {', '.join(open_after + missing_after)}")
     for a in missing_after:
@@ -564,6 +606,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         # A declaration is all about its blocker; a note names it in the
         # sentence that makes the claim.
         text = whole if kind == "declared wait" else claim_sentences(whole)
+    claim_asks_person = asks_person(text)
 
     def known(found):
         # This task's own branch or worktree ("t-<this id>-base") is this
@@ -620,12 +663,12 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
                 replied = replied_on_thread(q, threads_of(owner))
             except SourceError as e:
                 unjudged.append(str(e))
-                check_item_parts(item, strong.append)
+                check_item_parts(item, weak.append)
                 return
             if replied is None:
                 unjudged.append(f"item {item['id']}: the person's question is on thread "
                                 f"{q.get('threadId')}, which is not among the threads read")
-                check_item_parts(item, strong.append)
+                check_item_parts(item, weak.append)
                 return
             if replied:
                 q = None
@@ -634,7 +677,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
                           f"(\"{str(q.get('text') or '')[:60]}\") and the agent has not answered since")
         else:
             held.append(label)
-        check_item_parts(item, strong.append)
+        check_item_parts(item, weak.append)
 
     # 1. Blocking tasks: `after` edges and task ids the claim names.
     for tid in dict.fromkeys(open_after + ids(TASK_ID)):
@@ -656,6 +699,9 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
                     hold_item(r, f"task {tid} is agent work waiting on open item {r['id']}", dep)
             elif reaches_person(dep, index, now):
                 held.append(f"task {tid} is agent work behind a task a person holds")
+            elif tid in open_after and not claim_asks_person:
+                # The edge is the queue's order, and the claim asks no person.
+                backed.append(f"after edge to open agent task {tid}")
             elif dep_wait and (dep_wait.get("until") or 0) > now:
                 weak.append(f"blocker task {tid} is agent work, itself in a declared wait "
                             f"(\"{dep_wait.get('what', '')[:80]}\")")
@@ -719,7 +765,7 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
                 unjudged.append(str(e))
     for th in linked:
         cs = th.get("comments") or []
-        if th.get("status", "open") == "open" and cs and not is_person_author(cs[-1].get("author")):
+        if thread_open(th) and cs and not is_person_author(cs[-1].get("author")):
             held.append(f"linked open thread {th.get('id')} ends on an agent's comment, "
                         "awaiting a person (a thread, not a review item)")
     pc = last_person_comment(list(threads or []) + linked)
@@ -743,8 +789,25 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         if doc not in named_docs:
             docs_unread.append(f"links a doc; pending suggestions not read ({doc})")
 
-    # 6. Nothing a person holds.
-    if not held and not strong and not weak and not unjudged and not outside and not docs_unread:
+    # 6. A paused goal holds every task under it.
+    goal = task.get("goal")
+    paused = False
+    gstate = index.goals.get(ws, {}).get(goal)
+    if gstate is not None and gstate.get("status") in PAUSED_GOAL_STATUSES:
+        backed.append(f"goal {goal} is paused")
+        paused = True
+    elif gstate is None and ws in index.goal_errors:
+        unjudged.append(f"goal statuses unreadable, so whether the goal is paused is unknown: "
+                        f"{index.goal_errors[ws]}")
+
+    # 7. A declared wait that asks no person to act is on a peer, CI or an
+    #    outside party, and is backed.
+    if (claim and claim[0] == "declared wait" and not claim_asks_person):
+        backed.append(f"declared wait on a peer, CI, a threshold or an outside party "
+                      f"({' '.join(whole.split())[:80]})")
+
+    # 8. Nothing a person holds.
+    if not held and not backed and not strong and not weak and not unjudged and not outside and not docs_unread:
         msg = "the claim names no open item, person-owned task, open PR or open thread"
         answered = [r for r in own if r.get("answer")]
         if answered:
@@ -757,11 +820,15 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
 
     # A strong finding stands alone. A weak one means "nothing a person
     # holds", which a source that could not be read may contradict.
-    weak_counts = bool(weak) and not held and not unjudged and not docs_unread
-    if strong or weak_counts:
+    weak_counts = bool(weak) and not held and not backed and not unjudged and not docs_unread
+    if paused:
+        # The pause is why the work does not move, whatever the claim names.
+        res["verdict"] = CLEARED
+        backed.extend(f"finding set aside while the goal is paused: {e}" for e in strong)
+    elif strong or weak_counts:
         res["verdict"] = FLAGGED
         res["evidence"] = strong + (weak if weak_counts else [])
-    elif unjudged or outside or (docs_unread and not held):
+    elif (unjudged and not (backed and not weak)) or outside or (docs_unread and not held and not backed):
         res["verdict"] = UNJUDGED
     else:
         res["verdict"] = CLEARED
@@ -793,6 +860,11 @@ def run(boards, sources, now, repos_by_board):
         except SourceError as e:
             board_errors[ws] = str(e)
     index = Index(rows)
+    for ws in rows:
+        try:
+            index.goals[ws] = sources.goals(ws)
+        except SourceError as e:
+            index.goal_errors[ws] = str(e)
     results = []
     for ws, tasks in rows.items():
         for t in tasks:
@@ -809,7 +881,7 @@ def run(boards, sources, now, repos_by_board):
             except Exception as e:  # a row in a shape this script does not expect
                 r = {"board": ws, "task": t.get("id", "?"), "title": t.get("title", ""),
                      "status": t.get("status"), "assignee": t.get("assignee", ""),
-                     "claims": [], "evidence": [], "held": [], "verdict": UNJUDGED,
+                     "claims": [], "evidence": [], "held": [], "backed": [], "verdict": UNJUDGED,
                      "unjudged": [f"judging this row failed: {type(e).__name__}: {e}"]}
             if r:
                 results.append(r)
@@ -853,6 +925,8 @@ def report(results, board_errors, n_boards, verbose):
             lines.append(f"- {r['board']} {r['task']} [{r['status']}] {r['title'][:90]}")
             for h in r["held"]:
                 lines.append(f"    held by a person: {h}")
+            for b in r.get("backed", []):
+                lines.append(f"    backed: {b}")
             for u in r["unjudged"]:
                 lines.append(f"    not read: {u}")
     return "\n".join(lines)
@@ -886,7 +960,7 @@ def main(argv=None):
     except OSError as e:
         print(f"COULD NOT RUN: cannot read registry: {e}")
         return 2
-    boards = args.board or sorted(repos_by_board)
+    boards = list(dict.fromkeys(args.board or sorted(repos_by_board)))
     if not boards:
         print("COULD NOT RUN: no workspace_id in registry.yaml")
         return 2

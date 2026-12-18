@@ -152,6 +152,17 @@ def test_fill_replaces_every_token(installer, lc):
     assert urls["github broker"] == "http://127.0.0.1:8001/health"
 
 
+def test_the_board_server_checks_follow_board_server_url(installer, lc):
+    with open(EXAMPLE) as f:
+        values = lc.parse_local(f.read())
+    values["board_server_url"] = "http://127.0.0.1:4444"
+    filled = installer.fill_local(installer.BASE_CHECKS, values)
+    ports = {c["name"]: c["port"] for c in filled if c["type"] == "port"}
+    urls = {c["name"]: c["url"] for c in filled if c["type"] == "http"}
+    assert ports["live-feedback"] == 4444
+    assert urls["live-feedback local"] == "http://127.0.0.1:4444/"
+
+
 def test_base_checks_use_only_documented_keys(installer, lc):
     used = {m.group(2) for m in
             installer.LOCAL_TOKEN.finditer(json.dumps(installer.BASE_CHECKS))}

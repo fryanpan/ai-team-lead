@@ -23,6 +23,9 @@ local:
   # Local address of the claude-hive message broker (the hive's README names
   # its port).
   hive_url: http://127.0.0.1:8000
+  # Local address of the claude-workspaces board server. Read by
+  # scripts/blocked_claim_check.py.
+  board_server_url: http://127.0.0.1:8787
   # Local addresses of the GitHub channel broker and the Notion receiver.
   github_broker_url: http://127.0.0.1:8001
   notion_receiver_url: http://127.0.0.1:8002

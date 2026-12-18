@@ -1,0 +1,170 @@
+{
+ "id": "t-fixt0000",
+ "workspaceId": "w-fixt0001",
+ "title": "text",
+ "body": "text",
+ "assignee": "text",
+ "assigneeKind": "agent",
+ "assigneeId": "text",
+ "doneWhen": [
+  {
+   "id": "d-fixt0002",
+   "text": "text"
+  },
+  {
+   "id": "d-fixt0003",
+   "text": "text"
+  }
+ ],
+ "goal": "g-fixt0004",
+ "order": 4,
+ "status": "in-progress",
+ "after": [],
+ "links": [],
+ "transitions": [
+  {
+   "ts": 1794582677823,
+   "from": "triage",
+   "to": "todo",
+   "by": {
+    "id": "agent-fixture",
+    "name": "text",
+    "kind": "agent"
+   },
+   "note": "text"
+  },
+  {
+   "ts": 1794583651684,
+   "from": "todo",
+   "to": "in-progress",
+   "by": {
+    "id": "agent-fixture",
+    "name": "text",
+    "kind": "agent"
+   },
+   "note": "text"
+  },
+  {
+   "ts": 1794776110777,
+   "from": "in-progress",
+   "to": "todo",
+   "by": {
+    "id": "agent-fixture",
+    "name": "text",
+    "kind": "agent"
+   },
+   "note": "text"
+  },
+  {
+   "ts": 1794777023355,
+   "from": "todo",
+   "to": "in-progress",
+   "by": {
+    "id": "agent-fixture",
+    "name": "text",
+    "kind": "agent"
+   },
+   "note": "text"
+  }
+ ],
+ "createdAt": 1794582660768,
+ "createdBy": "text",
+ "updatedAt": 1794777023355,
+ "titleWrittenAt": 1794582660768,
+ "titleHead": "text",
+ "wordsRevision": 1,
+ "effortEstimate": {
+  "status": "ok",
+  "handsOnSeconds": 1800,
+  "wallClockSeconds": 172800,
+  "model": "text",
+  "promptVersion": 2,
+  "estimatedAt": 1794582661441,
+  "forTitleWrittenAt": 1794582660768,
+  "forGoal": "g-fixt0004",
+  "forWordsRevision": 1
+ },
+ "notes": [
+  {
+   "ts": 1794584227171,
+   "kind": "status",
+   "text": "text",
+   "agent": "text"
+  },
+  {
+   "ts": 1794584259181,
+   "kind": "status",
+   "text": "text",
+   "agent": "text"
+  },
+  {
+   "ts": 1794686531937,
+   "kind": "status",
+   "text": "text",
+   "agent": "text"
+  }
+ ],
+ "reviews": [
+  {
+   "id": "r-fixt0005",
+   "review": {
+    "shape": "decision",
+    "headline": "text",
+    "detail": "text",
+    "options": [
+     {
+      "id": "text",
+      "label": "text",
+      "detail": "text"
+     },
+     {
+      "id": "text",
+      "label": "text",
+      "detail": "text"
+     },
+     {
+      "id": "text",
+      "label": "text",
+      "detail": "text"
+     },
+     {
+      "id": "text",
+      "label": "text",
+      "detail": "text"
+     }
+    ],
+    "withdrawnAt": 1794682946315,
+    "withdrawnBy": "text",
+    "withdrawnReason": "text"
+   },
+   "createdAt": 1794584265368,
+   "createdBy": "text",
+   "filedBy": {
+    "id": "agent-fixture",
+    "name": "text",
+    "kind": "agent"
+   },
+   "judge": {
+    "at": 1794584266719,
+    "verdict": "ok",
+    "reason": "text"
+   }
+  }
+ ],
+ "externalWait": {
+  "what": "text",
+  "since": 1797045972491,
+  "declaredAt": 1797515442211,
+  "until": 1797544242211,
+  "by": "text"
+ },
+ "ownerKind": "agent",
+ "ownerSession": {
+  "agentId": "text",
+  "lastHeartbeat": 1797538069997,
+  "lastToolCallAt": 1797538069997,
+  "state": "text",
+  "stateLabel": "text",
+  "pluginVersion": "text"
+ }
+}

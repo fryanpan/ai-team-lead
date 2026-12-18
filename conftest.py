@@ -13,6 +13,7 @@ import tempfile
 
 TEST_LOCAL_VALUES = {
     "hive_url": "http://hive.test:1111",
+    "board_server_url": "http://board-server.test:4444",
     "github_broker_url": "http://github-broker.test:2222",
     "notion_receiver_url": "http://notion-receiver.test:3333",
     "notion_tunnel_host": "notion.test",

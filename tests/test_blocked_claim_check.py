@@ -63,8 +63,9 @@ def comment(author, text, ts):
 
 
 class FakeSources:
-    def __init__(self, boards, threads=None, prs=None, linked=None, fail=()):
+    def __init__(self, boards, threads=None, prs=None, linked=None, fail=(), goals=None):
         self.boards, self._threads, self._prs = boards, threads or {}, prs or {}
+        self._goals = goals or {}
         self._linked, self.fail = linked or {}, set(fail)
         self.pr_calls, self.thread_calls = [], []
 
@@ -72,6 +73,11 @@ class FakeSources:
         if ("board", ws) in self.fail:
             raise bc.SourceError(f"GET /workspaces/{ws}/tasks: connection refused")
         return self.boards[ws]
+
+    def goals(self, ws):
+        if ("goals", ws) in self.fail:
+            raise bc.SourceError(f"GET /workspaces/{ws}: connection refused")
+        return self._goals.get(ws, {})
 
     def threads(self, ws, tid):
         self.thread_calls.append(tid)
@@ -208,7 +214,7 @@ def test_a_claim_on_a_withdrawn_item_is_flagged():
 
 
 def test_a_wait_that_names_nothing_a_person_holds_is_flagged():
-    t = task("t-subj0001", "in-progress", externalWait=wait("the next CI failure"))
+    t = task("t-subj0001", "in-progress", externalWait=wait("Bryan to review the draft"))
     r = one([t], "t-subj0001")
     assert r["verdict"] == bc.FLAGGED
     assert r["evidence"] == ["the claim names no open item, person-owned task, open PR or open "
@@ -217,7 +223,7 @@ def test_a_wait_that_names_nothing_a_person_holds_is_flagged():
 
 def test_a_claim_on_agent_work_alone_is_flagged():
     dep = task("t-blkr0001", "in-progress", assignee="Other agent")
-    t = task("t-subj0001", after=["t-blkr0001"], notes=[note("Waits on t-blkr0001.")])
+    t = task("t-subj0001", after=["t-blkr0001"], notes=[note("Waits on t-blkr0001 and on Bryan to approve.")])
     r = one([dep, t], "t-subj0001")
     assert r["verdict"] == bc.FLAGGED
     assert r["evidence"] == ["blocker task t-blkr0001 is agent work (Other agent, in-progress) "
@@ -232,24 +238,48 @@ def test_a_claim_on_a_finished_task_is_flagged():
     assert r["evidence"][0] == "named blocker task t-blkr0001 is done"
 
 
-def test_the_baton_case_an_option_that_lets_the_agent_prep_first_is_flagged():
+def test_the_baton_case_an_option_that_lets_the_agent_prep_first_does_not_beat_a_held_item():
     baton = task("t-batn0001", reviews=[item("r-batonitem", options=[
         ("Prep, you upload", "I stage the files locally; you upload them."),
         ("Wait", "Nothing happens until you do it all.")])])
     t = task("t-subj0001", after=["t-batn0001"], notes=[note("Blocked on the docs baton.")])
     r = one([baton, t], "t-subj0001")
-    assert r["verdict"] == bc.FLAGGED
-    assert any('offers option "Prep, you upload"' in e for e in r["evidence"])
+    assert r["verdict"] == bc.CLEARED
+    assert any('offers option "Prep, you upload"' in e for e in r["weak_beside_held"])
 
 
-def test_an_item_whose_own_text_says_nothing_waits_on_it_is_flagged():
-    t = task("t-subj0001", reviews=[item("r-openitem01", detail="Keep or discard? Nothing waits on this.")],
+def test_an_item_whose_own_text_says_nothing_waits_on_it_does_not_beat_a_held_item():
+    t = task("t-subj0001", reviews=[item("r-openitem01", detail="Keep or discard? Declining will not block deploy.")],
              notes=[note("Blocked on r-openitem01.")])
     r = one([t], "t-subj0001")
-    assert r["verdict"] == bc.FLAGGED
-    assert r["evidence"] == ["open item r-openitem01 says in its own text that nothing waits on it"]
+    assert r["verdict"] == bc.CLEARED
+    assert r["weak_beside_held"] == ["open item r-openitem01 says in its own text that nothing waits on it"]
 
 
+@pytest.mark.parametrize("text", ["PRs #7 and #8", "PRs 7, 8", "PR #7/#8", "PR #7 and PR #8"])
+def test_every_pr_in_a_list_is_checked(text):
+    t = task("t-subj0001", notes=[note(f"Waiting on {text}.")])
+    prs = {("owner/repo", 7): {"state": "OPEN"}, ("owner/repo", 8): {"state": "MERGED", "mergedAt": "x"}}
+    r, _, src = judge_all([t], prs=prs)
+    assert sorted(src.pr_calls) == [("owner/repo", 7), ("owner/repo", 8)]
+    assert r["t-subj0001"]["verdict"] == bc.FLAGGED
+
+
+def test_a_resolved_linked_thread_ending_on_an_agent_is_not_held():
+    linked = {"th9": {"id": "th9", "status": "resolved",
+                      "comments": [comment(AGENT, "Question for you", NOW - HOUR)]}}
+    t = task("t-subj0001", notes=[note("Waiting on Bryan.")],
+             links=[{"kind": "thread", "docId": "d-doc000001", "threadId": "th9"}])
+    r = one([t], "t-subj0001", linked=linked)
+    assert r["held"] == []
+
+
+def test_the_same_board_given_twice_is_read_once(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(bc, "run", lambda boards, *a, **k: (seen.append(list(boards)) or ([], {})))
+    monkeypatch.setattr(bc, "parse_registry", lambda text: {})
+    bc.main(["--server", "http://x", "--registry", __file__, "--board", WS, "--board", WS])
+    assert seen == [[WS]]
 def test_a_person_speaking_last_on_the_tasks_thread_is_flagged():
     t = task("t-subj0001", reviews=[item("r-openitem01")],
              notes=[note("Waiting on r-openitem01.", NOW - 5 * HOUR)])
@@ -309,7 +339,7 @@ def test_unreadable_threads_make_an_otherwise_cleared_task_could_not_judge():
 
 def test_a_row_in_an_unexpected_shape_is_could_not_judge_and_the_rest_still_run():
     broken = task("t-subj0001", reviews=["not a review item"], notes=[note("Waits on the owner.")])
-    fine = task("t-subj0002", "in-progress", externalWait=wait("the next CI run"))
+    fine = task("t-subj0002", "in-progress", externalWait=wait("Bryan to approve the run"))
     got, _, _ = judge_all([broken, "not a task row", fine])
     assert got["t-subj0001"]["verdict"] == bc.UNJUDGED
     assert got["t-subj0001"]["unjudged"][0].startswith("judging this row failed:")
@@ -409,7 +439,7 @@ def test_a_statement_after_a_declared_wait_supersedes_it():
 
 
 def test_a_declared_wait_after_the_last_statement_still_stands():
-    t = task("t-subj0001", "in-progress", externalWait=wait("the next CI failure", declared=NOW - HOUR),
+    t = task("t-subj0001", "in-progress", externalWait=wait("Bryan to review the failure", declared=NOW - HOUR),
              notes=[note("Wrote the tests; two left.", NOW - 3 * HOUR)])
     assert one([t], "t-subj0001")["verdict"] == bc.FLAGGED
 
@@ -768,7 +798,7 @@ def test_the_tasks_own_items_and_edges_named_outside_the_claim_are_not_could_not
     r = one([t], "t-subj0001")
     assert r["verdict"] == bc.CLEARED and r["unjudged"] == []
     dep = task("t-blkr0001", "in-progress", assignee="Other agent")
-    t2 = task("t-subj0002", after=["t-blkr0001"], notes=[note("Rebased on t-blkr0001. Waiting on it.")])
+    t2 = task("t-subj0002", after=["t-blkr0001"], notes=[note("Rebased on t-blkr0001. Waiting on Bryan to approve it.")])
     r2 = one([dep, t2], "t-subj0002")
     assert r2["verdict"] == bc.FLAGGED and r2["unjudged"] == []
 
@@ -885,9 +915,12 @@ def test_a_held_row_with_a_doc_named_outside_the_claim_stays_cleared():
 def test_a_strong_finding_still_flags_a_quoted_only_claim():
     p = task("t-pers0001", assignee="Owner", assigneeKind="person")
     t = task("t-subj0001", after=["t-pers0001"],
-             reviews=[item("r-openitem01", detail="Keep or discard? Nothing waits on this.")],
-             notes=[note('Edited the status comment to "Waiting on the owner".')])
-    r = one([p, t], "t-subj0001")
+             reviews=[item("r-openitem01")],
+             notes=[note('Edited the status comment to "Waiting on the owner".', NOW - 5 * HOUR)])
+    threads = {"t-subj0001": [{"id": "th1", "status": "open", "comments": [
+        comment(AGENT, "Here is the question.", NOW - 6 * HOUR),
+        comment(PERSON, "Go ahead.", NOW - 3 * HOUR)]}]}
+    r = one([p, t], "t-subj0001", threads=threads)
     assert r["verdict"] == bc.FLAGGED and r["evidence"]
     assert QUOTED_ONLY_NOTE in r["unjudged"]
     assert r["claims"][0] == "block_task: after t-pers0001"
@@ -906,3 +939,83 @@ def test_a_quote_across_sentences_after_a_bracket_dash_or_emphasis_is_a_quote(te
     r = one([dep, t], "t-subj0001")
     assert r["evidence"] == [] and r["verdict"] == bc.UNJUDGED
     assert QUOTED_ONLY_NOTE in r["unjudged"] and UNPAIRED_NOTE not in r["unjudged"]
+
+
+# --- false flags: ordering edges, paused goals, waits on outside parties ------------
+
+def test_an_after_edge_to_open_agent_work_is_ordering_not_a_false_claim():
+    rows = [task("t-subj0001", "todo", after=["t-prior0001"],
+                 notes=[note("Waits on t-prior0001.")]),
+            task("t-prior0001", "in-progress")]
+    r = one(rows, "t-subj0001")
+    assert r["verdict"] == bc.CLEARED
+    assert any("after edge to open agent task t-prior0001" in b for b in r["backed"])
+
+
+def test_an_after_edge_to_agent_work_still_flags_a_claim_that_waits_on_a_person():
+    rows = [task("t-subj0001", "todo", after=["t-prior0001"],
+                 notes=[note("Waiting on Bryan to review the design.")]),
+            task("t-prior0001", "in-progress")]
+    assert one(rows, "t-subj0001")["verdict"] == bc.FLAGGED
+
+
+def test_a_task_in_a_paused_goal_is_held_by_the_pause():
+    rows = [task("t-subj0001", "todo", goal="g-paused0001", after=["t-prior0001"],
+                 notes=[note("Waiting on Bryan to review the design.")]),
+            task("t-prior0001", "in-progress")]
+    r = one(rows, "t-subj0001", goals={WS: {"g-paused0001": {"status": "triage"}}})
+    assert r["verdict"] == bc.CLEARED
+    assert any("goal g-paused0001 is paused" in b for b in r["backed"])
+
+
+def test_a_live_goal_does_not_hold_a_task():
+    rows = [task("t-subj0001", "todo", notes=[note("Waiting on Bryan to review the design.")])]
+    r = one(rows, "t-subj0001", goals={WS: {"g-goal00001": {"status": "todo"}}})
+    assert r["verdict"] == bc.FLAGGED
+
+
+def test_a_paused_goal_clears_a_task_even_when_the_named_blocker_is_gone():
+    rows = [task("t-subj0001", "todo", goal="g-paused0001", notes=[note("Blocked on t-prior0001.")]),
+            task("t-prior0001", "done")]
+    r = one(rows, "t-subj0001", goals={WS: {"g-paused0001": {"status": "triage"}}})
+    assert r["verdict"] == bc.CLEARED
+    assert any("goal g-paused0001 is paused" in b for b in r["backed"])
+    assert any("t-prior0001" in b and "set aside" in b for b in r["backed"])
+
+
+def test_unreadable_goal_statuses_make_a_weak_finding_could_not_judge():
+    rows = [task("t-subj0001", "todo", notes=[note("Waiting on Bryan to review the design.")])]
+    r = one(rows, "t-subj0001", fail=[("goals", WS)])
+    assert r["verdict"] == bc.UNJUDGED
+    assert any("goal" in u for u in r["unjudged"])
+
+
+@pytest.mark.parametrize("what", [
+    "the vendor's reply to a support ticket; nothing yet",
+    "a sibling agent confirming its service runs",
+    "CI on the PR to finish",
+    "the weekly usage threshold to reset",
+    "Bryan making 10 or more spoken requests between restarts",
+])
+def test_a_declared_wait_on_a_peer_ci_threshold_or_outside_party_is_backed(what):
+    rows = [task("t-subj0001", "in-progress", externalWait=wait(what))]
+    r = one(rows, "t-subj0001")
+    assert r["verdict"] == bc.CLEARED
+    assert any("declared wait" in b for b in r["backed"])
+
+
+@pytest.mark.parametrize("what", [
+    "Bryan's phone check of the live pages",
+    "Bryan's review of every tool (open review item)",
+    "Bryan to approve the design",
+    "a reply from Bryan",
+])
+def test_a_declared_wait_that_asks_a_person_to_act_flags_without_an_open_item(what):
+    rows = [task("t-subj0001", "in-progress", externalWait=wait(what))]
+    assert one(rows, "t-subj0001")["verdict"] == bc.FLAGGED
+
+
+def test_a_declared_wait_that_asks_a_person_is_held_by_an_open_item():
+    rows = [task("t-subj0001", "in-progress", externalWait=wait("Bryan's review of the design"),
+                 reviews=[item("r-open00001")])]
+    assert one(rows, "t-subj0001")["verdict"] == bc.CLEARED

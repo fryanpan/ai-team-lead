@@ -77,7 +77,8 @@ class FakeSources:
     def goals(self, ws):
         if ("goals", ws) in self.fail:
             raise bc.SourceError(f"GET /workspaces/{ws}: connection refused")
-        return self._goals.get(ws, {})
+        # The default task's goal is live unless a test says otherwise.
+        return {"g-goal00001": {"status": "todo"}, **self._goals.get(ws, {})}
 
     def threads(self, ws, tid):
         self.thread_calls.append(tid)
@@ -253,7 +254,7 @@ def test_an_item_whose_own_text_says_nothing_waits_on_it_does_not_beat_a_held_it
              notes=[note("Blocked on r-openitem01.")])
     r = one([t], "t-subj0001")
     assert r["verdict"] == bc.CLEARED
-    assert r["weak_beside_held"] == ["open item r-openitem01 says in its own text that nothing waits on it"]
+    assert r["weak_beside_held"] == ["open item r-openitem01 says in its own text that it will not block"]
 
 
 @pytest.mark.parametrize("text", ["PRs #7 and #8", "PRs 7, 8", "PR #7/#8", "PR #7 and PR #8"])
@@ -280,6 +281,8 @@ def test_the_same_board_given_twice_is_read_once(monkeypatch, capsys):
     monkeypatch.setattr(bc, "parse_registry", lambda text: {})
     bc.main(["--server", "http://x", "--registry", __file__, "--board", WS, "--board", WS])
     assert seen == [[WS]]
+
+
 def test_a_person_speaking_last_on_the_tasks_thread_is_flagged():
     t = task("t-subj0001", reviews=[item("r-openitem01")],
              notes=[note("Waiting on r-openitem01.", NOW - 5 * HOUR)])
@@ -1019,3 +1022,126 @@ def test_a_declared_wait_that_asks_a_person_is_held_by_an_open_item():
     rows = [task("t-subj0001", "in-progress", externalWait=wait("Bryan's review of the design"),
                  reviews=[item("r-open00001")])]
     assert one(rows, "t-subj0001")["verdict"] == bc.CLEARED
+
+
+# --- review of the false-flag fix: six findings ---------------------------------------
+
+@pytest.mark.parametrize("what", ["Bryan", "the owner to confirm", "Bryan's go-ahead"])
+def test_a_declared_wait_that_names_a_person_asks_that_person(what):
+    rows = [task("t-subj0001", "in-progress", externalWait=wait(what))]
+    assert one(rows, "t-subj0001")["verdict"] == bc.FLAGGED
+
+
+@pytest.mark.parametrize("what", ["Bryan using the map", "Bryan opening the app twice",
+                                  "the user visiting the page"])
+def test_a_wait_that_only_describes_a_persons_use_asks_nothing(what):
+    rows = [task("t-subj0001", "in-progress", externalWait=wait(what))]
+    assert one(rows, "t-subj0001")["verdict"] == bc.CLEARED
+
+
+def test_an_after_edge_note_that_names_a_person_asks_that_person():
+    rows = [task("t-subj0001", "todo", after=["t-prior0001"],
+                 notes=[note("Waiting on Bryan's go-ahead.")]),
+            task("t-prior0001", "in-progress")]
+    assert one(rows, "t-subj0001")["verdict"] == bc.FLAGGED
+
+
+def test_an_unreadable_source_stays_could_not_judge_beside_a_backed_edge():
+    rows = [task("t-subj0001", "todo", after=["t-prior0001"],
+                 notes=[note("Waits on t-prior0001 and PR #12.")]),
+            task("t-prior0001", "in-progress")]
+    r = one(rows, "t-subj0001", prs={("owner/repo", 12): bc.SourceError("gh: timed out")})
+    assert r["verdict"] == bc.UNJUDGED
+
+
+def test_a_backed_edge_does_not_hide_a_weak_finding_about_another_blocker():
+    rows = [task("t-subj0001", "todo", after=["t-prior0001"],
+                 notes=[note("Waits on t-prior0001 and t-other0001.")]),
+            task("t-prior0001", "in-progress"),
+            task("t-other0001", "in-progress", assignee="Other agent")]
+    r = one(rows, "t-subj0001")
+    assert r["verdict"] == bc.FLAGGED
+    assert any("t-other0001" in e for e in r["evidence"])
+
+
+def test_a_bare_number_after_and_is_not_a_pr_unless_the_list_began_bare():
+    t = task("t-subj0001", notes=[note("Waiting on PR #41 and 3 follow-up fixes.")])
+    _, _, src = judge_all([t], prs={("owner/repo", 41): {"state": "OPEN"}})
+    assert src.pr_calls == [("owner/repo", 41)]
+
+
+def test_an_item_that_says_nothing_waits_on_it_holds_nothing_and_is_flagged():
+    t = task("t-subj0001", reviews=[item("r-openitem01", detail="Nothing waits on this.")],
+             notes=[note("Blocked on r-openitem01.")])
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.FLAGGED
+    assert r["held"] == []
+    assert "says in its own text that nothing waits on it" in r["evidence"][0]
+
+
+def test_a_weak_item_note_is_printed_in_the_report():
+    t = task("t-subj0001", reviews=[item("r-openitem01", detail="Declining will not block deploy.")],
+             notes=[note("Blocked on r-openitem01.")])
+    results, errors, _ = judge_all([t])
+    text = bc.report(list(results.values()), errors, 1, verbose=True)
+    assert "note: open item r-openitem01 says in its own text that it will not block" in text
+
+
+PAUSED = {WS: {"g-paused0001": {"status": "triage"}}}
+
+
+def test_a_paused_goal_still_flags_a_person_who_commented_last():
+    t = task("t-subj0001", goal="g-paused0001", reviews=[item("r-openitem01")],
+             notes=[note("Waiting on r-openitem01.", NOW - 5 * HOUR)])
+    threads = {"t-subj0001": [{"id": "th1", "status": "open", "comments": [
+        comment(PERSON, "Can you answer this?", NOW - 3 * HOUR)]}]}
+    r = one([t], "t-subj0001", threads=threads, goals=PAUSED)
+    assert r["verdict"] == bc.FLAGGED
+    assert r["evidence"][0].startswith("a person commented last")
+
+
+def test_a_paused_goal_still_flags_an_unanswered_ask_for_more():
+    it = item("r-openitem01")
+    it["infoRequests"] = [{"text": "What would it cost?", "by": "Owner", "ts": NOW - HOUR, "threadId": "th9"}]
+    t = task("t-subj0001", goal="g-paused0001", reviews=[it],
+             notes=[note("Waiting on r-openitem01.", NOW - 2 * HOUR)])
+    threads = {"t-subj0001": [{"id": "th9", "status": "open", "comments": [comment(PERSON, "Why?", NOW - HOUR)]}]}
+    r = one([t], "t-subj0001", threads=threads, goals=PAUSED)
+    assert r["verdict"] == bc.FLAGGED
+
+
+def test_goal_statuses_unreadable_do_not_touch_a_row_with_no_goal():
+    t = task("t-subj0001", goal=None, reviews=[item("r-openitem01")],
+             notes=[note("Waiting on r-openitem01.")])
+    r = one([t], "t-subj0001", fail=[("goals", WS)])
+    assert r["verdict"] == bc.CLEARED
+
+
+def test_a_row_whose_judging_crashed_still_has_every_result_key():
+    t = task("t-subj0001", notes=[note("Blocked on r-openitem01.")], reviews="not-a-list")
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.UNJUDGED
+    assert r["weak_beside_held"] == [] and r["backed"] == []
+
+
+def test_a_paused_goal_is_not_applied_while_a_source_is_unread():
+    rows = [task("t-subj0001", "todo", goal="g-paused0001", notes=[note("Blocked on t-prior0001 and PR #12.")]),
+            task("t-prior0001", "done")]
+    r = one(rows, "t-subj0001", goals=PAUSED, prs={("owner/repo", 12): bc.SourceError("gh: timed out")})
+    assert r["verdict"] == bc.FLAGGED
+    assert r["evidence"] == ["named blocker task t-prior0001 is done"]
+
+
+def test_a_finding_set_aside_by_a_paused_goal_prints_in_the_default_report():
+    rows = [task("t-subj0001", "todo", goal="g-paused0001", notes=[note("Blocked on t-prior0001.")]),
+            task("t-prior0001", "done")]
+    results, errors, _ = judge_all(rows, goals=PAUSED)
+    text = bc.report(list(results.values()), errors, 1, verbose=False)
+    assert "set aside: named blocker task t-prior0001 is done" in text
+
+
+def test_a_goal_missing_from_the_boards_goal_list_is_could_not_judge():
+    rows = [task("t-subj0001", "todo", goal="g-gone000001", notes=[note("Waiting on Bryan to review the design.")])]
+    r = one(rows, "t-subj0001", goals={WS: {"g-other00001": {"status": "todo"}}})
+    assert r["verdict"] == bc.UNJUDGED
+    assert any("g-gone000001 is not in the board's goal list" in u for u in r["unjudged"])

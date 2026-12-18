@@ -16,7 +16,8 @@ project with `respawn: true`, depending on --mode:
     account-switch mode — after a /login, a session keeps the old account's
     MCP connections, RC registration, and startup env until it restarts.
 
-Launches via tmux (`zsh -ic 'claude --continue'`). The interactive zsh shell
+Launches via tmux (`zsh -ic 'claude --resume <id>'`, where <id> is the newest
+conversation that started in that project; see own_conversation). The interactive zsh shell
 sources ~/.zshrc, where the `claude` shell function injects the canonical
 channel + dev-plugin flags. Bare /Users/.../bin/claude does NOT get those
 flags.
@@ -33,7 +34,7 @@ default):
 
 Pass --no-auto-accept to skip the post-spawn dialog acceptance + cleanup.
 
-Pass --fresh to spawn every session with EMPTY context (no --continue). The
+Pass --fresh to spawn every session with EMPTY context (no --resume). The
 previous conversation is not lost -- it stays on disk and is resumable with
 /resume. For per-agent behaviour set `fresh_start: true` on a registry entry
 instead; that is how an assistant clears at task boundaries while a builder
@@ -58,7 +59,7 @@ import shlex
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, NamedTuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "..", ".."))
@@ -218,10 +219,8 @@ ACCOUNT_DIR: Optional[str] = None
 # settings, but a resumed conversation can keep an older model from its own
 # history, so a restart alone does not move it.
 MODEL: Optional[str] = None
-# --resume-id <uuid>: resume this exact conversation instead of `--continue`.
-# `--continue` picks the most recent transcript in the cwd's project dir, and
-# that dir can hold another project's conversation (measured 2026-11-04: a
-# relaunch came back as a different peer). One --at only.
+# --resume-id <uuid>: resume this exact conversation instead of the one
+# own_conversation() picks. One --at only.
 RESUME_ID: Optional[str] = None
 
 # Lead name in the lead-sandbox config, set by --sandbox. When set, the spawned
@@ -419,7 +418,7 @@ def humanize(name: str) -> str:
 # `skipSlashCommands: true` -- the text arrives as literal characters. So a
 # session cannot clear itself and cannot be told to, by anyone.
 #
-# Respawning WITHOUT --continue is therefore the only mechanical clear we have.
+# Respawning WITHOUT --resume is therefore the only mechanical clear we have.
 # It is not destructive: the previous conversation stays on disk and is
 # resumable with /resume. What it costs is the session's working context, so
 # this is right for assistants that should start each task clean and wrong for
@@ -432,7 +431,7 @@ def fresh_start_paths() -> set:
 
     Per-agent rather than global, because the whole point is that assistants
     clear at task boundaries while builders keep their history. A project with
-    no `fresh_start` field keeps the existing --continue behaviour.
+    no `fresh_start` field resumes its conversation as usual.
     """
     out = set()
     for fields in parse_registry(REGISTRY_PATH).values():
@@ -593,16 +592,16 @@ def resolve_home_path(cwd: str) -> str:
     session does NOT reliably get its own key: one project's worktree session
     stores its transcript under the MAIN repo's encoding, while another's
     stores it under the worktree's. Respawning at the wrong one makes
-    `--continue` find nothing and silently start a BRAND NEW session — the
+    it find nothing and silently start a BRAND NEW session — the
     running one's entire context, gone with no error.
 
     So don't guess from the shape of the path: walk up from the cwd and respawn
-    at the first ancestor that actually has a transcript.
+    at the first ancestor that holds a conversation resume_flag would resume.
     """
     p = os.path.realpath(cwd)
     stop = os.path.realpath(os.path.expanduser("~/dev"))
     while True:
-        if has_prior_session(p):
+        if own_conversation(p):
             return p
         parent = os.path.dirname(p)
         if parent == p or p == stop or not p.startswith(stop):
@@ -944,12 +943,12 @@ def collect_running_targets(running: Dict[int, Dict[str, str]],
         if home != cwd:
             print(f"[home] {display}: running in {cwd}\n"
                   f"       but its transcript lives under {home} — respawning there "
-                  f"so --continue resumes it.")
+                  f"so its conversation is resumed.")
         registry_home = registry_home_for(home)
         if registry_home and registry_home != os.path.realpath(home):
             print(f"[misplaced] {display}: home is {home}\n"
                   f"            but its registry path is {registry_home}.\n"
-                  f"            Respawning where it is, so --continue keeps its context —\n"
+                  f"            Respawning where it is, so it keeps its context —\n"
                   f"            but this session lives in a worktree and every respawn will\n"
                   f"            reproduce that until its transcript is migrated. See\n"
                   f"            'Misplaced session home' in the respawn-sessions SKILL.md.",
@@ -986,9 +985,9 @@ def transcript_dir_for(path: str) -> str:
     # Use realpath so a symlinked ~/dev (e.g., ~/dev -> /Volumes/Data/Users/...)
     # encodes to the same dir name Claude Code uses for transcripts when started
     # from a symlinked cwd. Without this, has_prior_session would miss every
-    # session and we'd fall back to plain `claude` (no --continue).
+    # session and we'd fall back to plain `claude` (no --resume).
     real = os.path.realpath(path)
-    encoded = real.replace("/", "-").replace("_", "-").replace(".", "-")
+    encoded = re.sub(r"[^A-Za-z0-9]", "-", real)
     return os.path.join(os.path.expanduser("~"), ".claude", "projects", encoded)
 
 
@@ -1005,33 +1004,171 @@ def resume_id_problem(path: str, resume_id: str) -> Optional[str]:
     transcript = os.path.join(transcript_dir_for(path), resume_id + ".jsonl")
     if not os.path.isfile(transcript):
         return f"no transcript {transcript} for {path}"
-    # The project-dir name is lossy (/, _ and . all become -), so two cwds can
-    # share it. Each transcript line records its real cwd; check that instead.
-    want = os.path.realpath(path)
-    seen = None
-    with open(transcript) as f:
-        for line in f:
-            try:
-                cwd = json.loads(line).get("cwd")
-            except (ValueError, AttributeError):
-                continue
-            if cwd:
-                seen = os.path.realpath(cwd)
-                break
-    if seen is None:
+    # The project-dir name is lossy (every other character becomes -), so two
+    # cwds can share it. Each transcript line records its real cwd; check that.
+    try:
+        facts = read_transcript_facts(transcript)
+    except OSError as e:
+        return f"cannot read {transcript}: {e}"
+    if facts.start_cwd is None:
         return f"{transcript} records no cwd, so it cannot be matched to {path}"
-    if seen != want:
-        return f"conversation {resume_id} ran in {seen}, not {want}"
+    if not belongs_to(facts, path):
+        return f"conversation {resume_id} ran in {facts.start_cwd}, not {os.path.realpath(path)}"
     return None
+
+
+def project_root(path: str) -> str:
+    """The main checkout that `path` belongs to: `path` minus a worktree part.
+
+    A bare `worktrees/` folder counts only inside a git checkout. One that
+    several projects share is not part of any of them."""
+    real = os.path.realpath(path)
+    root = real.split("/.claude/worktrees/")[0]
+    outer, sep, _ = root.partition("/worktrees/")
+    return outer if sep and os.path.exists(os.path.join(outer, ".git")) else root
+
+
+def in_same_project(seen: str, path: str) -> bool:
+    """True if `seen` is in the same project as `path`.
+
+    A conversation can start in the main checkout and move to a worktree, start
+    in a worktree and move back, or start in a subfolder. All are its own."""
+    root = project_root(path)
+    seen = os.path.realpath(seen)
+    return seen == root or seen.startswith(root + "/")
+
+
+def is_renamed_project(cwd: str) -> bool:
+    """True if `cwd` is gone and was not just a folder inside a live checkout."""
+    if os.path.exists(cwd):
+        return False
+    parent = os.path.dirname(cwd)
+    while parent != os.path.dirname(parent):
+        if os.path.exists(os.path.join(parent, ".git")):
+            return False
+        parent = os.path.dirname(parent)
+    return True
+
+
+class TranscriptFacts(NamedTuple):
+    start_cwd: Optional[str]  # first cwd recorded
+    last_cwd: Optional[str]   # last cwd recorded
+    has_turn: bool            # holds at least one user or assistant line
+    interactive: bool         # not purely one-shot `claude -p` runs
+
+
+def belongs_to(facts: TranscriptFacts, path: str) -> bool:
+    """True if the conversation began in `path`'s project, or began in a folder
+    since renamed and was last used in `path`'s project."""
+    if not facts.start_cwd:
+        return False
+    if in_same_project(facts.start_cwd, path):
+        return True
+    return is_renamed_project(facts.start_cwd) and in_same_project(facts.last_cwd, path)
+
+
+# Transcripts reach several GB. The start says where a conversation began, and
+# the end says whether a `claude -p` one was later continued by hand.
+_SCAN_BYTES = 4_000_000
+
+
+def read_transcript_facts(transcript: str) -> TranscriptFacts:
+    """Facts from the first and last 4MB of a transcript. Raises OSError."""
+    with open(transcript, "rb") as f:
+        data = f.read(_SCAN_BYTES)
+        size = os.fstat(f.fileno()).st_size
+        if size > _SCAN_BYTES:
+            f.seek(max(_SCAN_BYTES, size - _SCAN_BYTES))
+            data += b"\n" + f.read(_SCAN_BYTES)
+    start_cwd = last_cwd = None
+    has_turn = False
+    entrypoints = set()
+    for line in data.split(b"\n"):
+        try:
+            entry = json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        last_cwd = entry.get("cwd") or last_cwd
+        start_cwd = start_cwd or last_cwd
+        has_turn = has_turn or entry.get("type") in ("user", "assistant")
+        if entry.get("entrypoint"):
+            entrypoints.add(str(entry["entrypoint"]))
+    interactive = not entrypoints or any(not e.startswith("sdk") for e in entrypoints)
+    return TranscriptFacts(start_cwd, last_cwd, has_turn, interactive)
+
+
+# path -> resume flag. main() fills it before the kill phase, so the choice it
+# printed is the one used, and no transcript is read after a session is killed.
+_RESUME_FLAGS: Dict[str, str] = {}
 
 
 def resume_flag(path: str) -> str:
     """The resume part of the claude command line for a session at `path`."""
     if RESUME_ID:
         return f" --resume {shlex.quote(RESUME_ID)}"
-    if has_prior_session(path) and not wants_fresh(path):
-        return " --continue"
-    return ""
+    if path not in _RESUME_FLAGS:
+        own = None if wants_fresh(path) else own_conversation(path)
+        _RESUME_FLAGS[path] = f" --resume {shlex.quote(own)}" if own else ""
+    return _RESUME_FLAGS[path]
+
+
+def context_note(path: str) -> str:
+    """What the operator is told about the context a spawn at `path` gets."""
+    flag = resume_flag(path)
+    if flag:
+        return f"resumes {flag.split()[-1]}"
+    if wants_fresh(path):
+        return "empty context, as requested"
+    if has_prior_session(path):
+        return ("EMPTY CONTEXT: no resumable conversation of its own there. "
+                "Use --at <path> --resume-id <uuid> to choose one")
+    return "empty context, no history there"
+
+
+def shared_conversations(to_spawn: List[Tuple[str, str]]) -> List[str]:
+    """One line per conversation that two or more spawns would both resume."""
+    names: Dict[str, List[str]] = {}
+    for name, path in to_spawn:
+        flag = resume_flag(path)
+        if flag:
+            names.setdefault(flag.split()[-1], []).append(name)
+    return [f"{', '.join(n)} would all resume {conversation}"
+            for conversation, n in names.items() if len(n) > 1]
+
+
+def own_conversation(path: str) -> Optional[str]:
+    """Id of the newest interactive conversation that began in `path`'s project.
+
+    Never `--continue`: once a session has `cd`ed into this folder, --continue
+    here can resume THAT session's conversation. Two live sessions then append
+    to one transcript, and each reads the other project's history. Seen
+    2026-09-14, 2026-11-04 and 2026-12-17.
+
+    Skipped: one-shot `claude -p` runs and transcripts with no turns, which can
+    be newer than the real conversation, and any file that cannot be read."""
+    transcript_dir = transcript_dir_for(path)
+    if not os.path.isdir(transcript_dir):
+        return None
+    found = []
+    for entry in os.listdir(transcript_dir):
+        stem, ext = os.path.splitext(entry)
+        if ext != ".jsonl" or not _UUID_RE.match(stem):
+            continue
+        full = os.path.join(transcript_dir, entry)
+        try:
+            found.append((os.path.getmtime(full), stem, full))
+        except OSError:
+            continue
+    for _, stem, full in sorted(found, reverse=True):
+        try:
+            facts = read_transcript_facts(full)
+        except OSError:
+            continue
+        if facts.has_turn and facts.interactive and belongs_to(facts, path):
+            return stem
+    return None
 
 
 def has_prior_session(path: str) -> bool:
@@ -1698,8 +1835,8 @@ Flags:
                    different conversation and brings the peer back blank. Kills
                    anything live at that cwd first, like `--mode running`.
   --resume-id <uuid> With exactly one --at: resume that conversation
-                   (`claude --resume <uuid>`) instead of `--continue`. Use it
-                   when `--continue` would pick the wrong transcript, e.g. the
+                   (`claude --resume <uuid>`) instead of the newest one of its own. Use it
+                   when that would pick the wrong transcript, e.g. the
                    cwd's project dir holds another peer's conversation. Refuses
                    unless <uuid>.jsonl is in that cwd's own project dir.
   --execute        Actually perform kills/spawns. Without this it's dry-run.
@@ -1988,6 +2125,7 @@ def main() -> int:
         print(f"\nWill SPAWN ({len(to_spawn)}):")
         for name, path in to_spawn:
             print(f"  + {name:25s}  {path}")
+            print(f"    {context_note(path)}")
         print(f"  on {'account folder ' + ACCOUNT_DIR if ACCOUNT_DIR else 'the default ~/.claude login'}")
         # Resolve the add-on now, so a dry run shows a missing one.
         if private_prompt_flag():
@@ -1997,6 +2135,16 @@ def main() -> int:
 
     if not (to_kill or to_spawn):
         return 0
+
+    shared = shared_conversations(to_spawn)
+    if shared:
+        for line in shared:
+            print(f"  [error] {line}", file=sys.stderr)
+        print("Refusing to run: two sessions must not write to one conversation. "
+              "Give one its own with --at <path> --resume-id <uuid>, or start it "
+              "empty with --only <name> --fresh. Nothing was killed.",
+              file=sys.stderr)
+        return 1
 
     # Check every remote-board env before anything is killed: a peer killed
     # and then refused a spawn is a peer gone, not a peer left alone.

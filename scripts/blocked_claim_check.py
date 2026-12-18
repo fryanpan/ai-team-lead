@@ -110,6 +110,7 @@ SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
 
 
 QUOTE_MARK = re.compile("[\"\u201c\u201d]")
+QUOTE_AFTER = ".,;:!?)]}'\u2019-"
 
 
 def _sentences(text):
@@ -134,8 +135,17 @@ def _sentences(text):
         for q in QUOTED.finditer(text, a, b):
             masked[q.start():q.end()] = [True] * (q.end() - q.start())
     left = [m for m in QUOTE_MARK.finditer(text) if not masked[m.start()]]
+    def opens(m):
+        return m.start() == 0 or text[m.start() - 1].isspace() or text[m.start() - 1] == ":"
+
+    def closes(m):
+        return m.end() == len(text) or text[m.end()].isspace() or text[m.end()] in QUOTE_AFTER
+
+    # A pair across a sentence break is a quote only if it is placed like one:
+    # two inch marks (6" ... 8") are not.
     pairs = len(left) % 2 == 0 and all(
-        o.group() + c.group() in ('""', "\u201c\u201d") for o, c in zip(left[::2], left[1::2]))
+        o.group() + c.group() in ('""', "\u201c\u201d") and opens(o) and closes(c)
+        for o, c in zip(left[::2], left[1::2]))
     unpaired = None
     if pairs:
         for o, c in zip(left[::2], left[1::2]):
@@ -184,6 +194,16 @@ def reaches_person(dep, index, now, depth=0):
     return any(a in index.task and is_open_task(index.task[a])
                and reaches_person(index.task[a], index, now, depth + 1)
                for a in dep.get("after") or [])
+
+
+def raw_claim(text, status):
+    """is_claim with no quote handling: whether any sentence would make the
+    claim if nothing in it were quoted."""
+    for sentence in SENTENCE.split(text or ""):
+        t = NEGATION.sub(" ", sentence)
+        if CLAIM.search(t) and (status != "in-progress" or SELF_CLAIM.search(t)):
+            return True
+    return False
 
 
 def is_claim(text, status):
@@ -477,6 +497,10 @@ def find_claim(task, threads, now):
         ts, source, text = st[-1]
         if is_claim(text, task.get("status")):
             return ("statement", ts, source, text)
+        # Quote handling must never make a row disappear: a claim found only
+        # in quoted text is kept, to be marked could-not-judge.
+        if raw_claim(text, task.get("status")):
+            return ("quoted statement", ts, source, text)
     return None
 
 
@@ -518,6 +542,10 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
         res["claims"].append(f"block_task: after {', '.join(open_after + missing_after)}")
     for a in missing_after:
         unjudged.append(f"after edge to task {a}, which is on no board read")
+    quoted_only = bool(claim) and claim[0] == "quoted statement"
+    if quoted_only:
+        unjudged.append("the claim is only in quoted text; whether it is the agent's own "
+                        "claim is not guessed")
     if claim and claim[0] == "statement" and quote_unpaired(claim[3]):
         # Judged anyway: a strong finding stands whether or not it is quoted.
         unjudged.append("a quote mark in the claim sentence does not close in that "
@@ -549,8 +577,11 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
 
     # An id named in another sentence of the claiming statement may be the
     # blocker or may be other work. Neither is guessed. The task's own items
-    # and edges are judged anyway, so they are skipped. These notes do not
-    # cancel a weak finding about a blocker the claim sentence names.
+    # and edges are judged anyway, so they are skipped. A task or item id
+    # there makes the row could-not-judge, but does not cancel a weak finding
+    # about a blocker the claim sentence names. A doc id there joins the
+    # unread docs instead: a doc is never read, so it can only be one more
+    # hold, and it decides the row only when nothing else does (step 5).
     outside, docs_unread = [], []
     if claim and claim[0] != "declared wait":
         mine = {task["id"], *after, *(r.get("id") for r in own if isinstance(r, dict))}
@@ -721,7 +752,9 @@ def judge(task, ws, index, sources, repos, now, threads, threads_error):
     # A strong finding stands alone. A weak one means "nothing a person
     # holds", which a source that could not be read may contradict.
     weak_counts = bool(weak) and not held and not unjudged and not docs_unread
-    if strong or weak_counts:
+    if quoted_only:
+        res["verdict"] = UNJUDGED
+    elif strong or weak_counts:
         res["verdict"] = FLAGGED
         res["evidence"] = strong + (weak if weak_counts else [])
     elif unjudged or outside or (docs_unread and not held):

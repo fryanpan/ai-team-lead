@@ -121,11 +121,17 @@ def test_a_declared_wait_that_has_lapsed_is_not_a_claim():
     assert one([t], "t-subj0001") is None
 
 
-def test_a_negated_or_quoted_wait_is_not_a_claim():
+QUOTED_ONLY_NOTE = ("the claim is only in quoted text; whether it is the agent's own "
+                    "claim is not guessed")
+
+
+def test_a_negated_wait_is_not_a_claim_and_a_quoted_one_is_could_not_judge():
     t1 = task("t-subj0001", notes=[note("The fix shipped, so nothing is blocked now.")])
     t2 = task("t-subj0002", notes=[note('Edited the status comment to "Waiting on the owner".')])
     got, _, _ = judge_all([t1, t2])
-    assert got == {}
+    assert set(got) == {"t-subj0002"}
+    assert got["t-subj0002"]["verdict"] == bc.UNJUDGED
+    assert got["t-subj0002"]["unjudged"] == [QUOTED_ONLY_NOTE]
 
 
 def test_a_wait_mentioned_in_passing_on_a_worked_row_is_not_a_claim_but_one_about_the_row_is():
@@ -655,14 +661,27 @@ UNPAIRED_NOTE = ("a quote mark in the claim sentence does not close in that sent
                  "whether the claim is quoted is not guessed")
 
 
-def test_a_quoted_claim_that_spans_sentences_is_not_a_claim():
+def test_a_quoted_claim_that_spans_sentences_is_could_not_judge_not_dropped():
     t = task("t-subj0001", notes=[note('He wrote "we are blocked on the vendor. Please hold." Shipped the fix.')])
-    assert one([t], "t-subj0001") is None
+    r = one([t], "t-subj0001")
+    assert r["verdict"] == bc.UNJUDGED and r["unjudged"] == [QUOTED_ONLY_NOTE]
 
 
-def test_a_claim_in_the_middle_of_a_quote_over_three_sentences_is_not_a_claim():
-    t = task("t-subj0001", notes=[note('Bryan wrote "Done. Blocked on the vendor. Will retry." Moving on.')])
-    assert one([t], "t-subj0001") is None
+def test_a_claim_in_the_middle_of_a_quote_over_three_sentences_is_not_read_as_the_claim():
+    dep = task("t-blkr0001", "done")
+    t = task("t-subj0001", notes=[note('Bryan wrote "Done. Blocked on t-blkr0001. Will retry." Moving on.')])
+    r = one([dep, t], "t-subj0001")
+    assert r["verdict"] == bc.UNJUDGED and r["evidence"] == []
+    assert QUOTED_ONLY_NOTE in r["unjudged"]
+
+
+def test_two_inch_marks_in_different_sentences_do_not_pair_and_drop_the_claim():
+    dep = task("t-blkr0001", "done")
+    t = task("t-subj0001", notes=[note('Printed the 6" proof. Blocked on t-blkr0001. The 8" proof is next.')])
+    r = one([dep, t], "t-subj0001")
+    assert r is not None and r["verdict"] == bc.FLAGGED
+    assert r["evidence"] == ["named blocker task t-blkr0001 is done"]
+    assert r["unjudged"] == [UNPAIRED_NOTE]
 
 
 def test_text_outside_a_quote_that_spans_sentences_is_still_read():

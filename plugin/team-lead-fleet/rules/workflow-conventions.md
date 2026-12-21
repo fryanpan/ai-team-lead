@@ -224,6 +224,18 @@ able to do."*
 - **Judge each option against those criteria:** which it meets as it ships, which need building, and
   which it cannot meet.
 
+**A tool is built for its primary use case (2026-12-20).** Bryan, on a tool page that opened with a
+check of the team's own estimates when its job was to judge whether real projects worked: *"In the
+future, when designing tools, please keep this rule in mind — remember the primary use case.  Focus
+on that.  Keep it simple."*
+
+- **Before you design a tool, write its primary use case in one sentence**, taken from the plan or the
+  request that asked for it.
+- **Every section, figure and control serves that use case.** Lead with what it needs.
+- **Move anything for a secondary or internal purpose to a separate page**, such as a check of the
+  tool's own estimates.
+- **A UX review fails any section it cannot tie to the primary use case.**
+
 ### Research the options broadly before agents converge on one (2026-10-15)
 
 Set by the user on a multi-agent design thread, after a recommendation switched providers and every

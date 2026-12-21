@@ -557,6 +557,14 @@ Bryan: *"you must update all architecture docs related to a change where needed.
 
 - **Never mark a UI task complete because the code is written.** State what you verified and what you could not.
 - **For a deploy changing user-facing UI**, run `/ux-review` before shipping. Skip only for purely back-end work.
+- **A UI tool or mock reaches him only after a fresh UX review passes it (2026-12-20).** Bryan, on a tool
+  page that reached him before any review: *"don't just build shit and show it to me. It's almost always
+  awful and needs rework. I want tools to be close to good already before they get to me"*.
+  - **A fresh subagent runs the `ux-review` skill** against the tool's primary use case, at laptop and
+    phone width.
+  - **Fix every failed check, then attach the passing report** to the task as proof before you file the
+    review item that links the tool.
+  - **No passing report, no link to him.**
 - **Validate on target what tests miss.** Report back if verification on target was not done.
 - **Tests meet `test-quality.md`**, including watching each new test fail without its fix.
 - At the start of a worktree session that will commit, check the worktree is current with its base and say so.

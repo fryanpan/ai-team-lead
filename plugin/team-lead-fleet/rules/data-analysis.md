@@ -13,6 +13,7 @@ The method lives in the skills. This rule is only what must fire before you woul
   - Follow about ten real cases from input to output.
   - Compare with what happened elsewhere.
   - If the result is surprising, find the cause before you send it. Restating the method is not a cause.
+- **Before an interactive tool goes to Bryan for review, write a sanity check of its results and link it in the review item.** Bryan, 2026-12-29: *"On every tool you've asked me to review, please run a sanity check to see if the results make sense before presenting to me. Make this part of the process"*. Cover every place or case the tool offers, at the lowest, default and highest setting of each control. Put what goes in beside what comes out, and compare each gain with the most possible. Fix each odd result, or show its cause where a reader would ask. A changed model needs a new check.
 - **A quick exploratory question:** `eda`. **A page, chart or report built on numbers:** `data-page`.
 - **Every figure says whether it is measured or estimated.** Bryan, 2026-12-08: *"For quantities that are measured, we should say so. And for quantities that are estimated or modeled we should say so clearly."*
   - **Measured:** a counted or observed figure, and arithmetic on measured inputs (a rate, a median, a share).

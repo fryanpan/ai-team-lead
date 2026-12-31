@@ -56,6 +56,18 @@ to discuss and respond."*
   a foreground call wait until it ends. On the same day a team-lead call ran about four hours and
   every scheduled run in that window was missed.
 
+### A recurring job runs on a board schedule, never on a session timer (2026-12-31)
+
+Bryan, after a lead's daily check stopped because its session timer had expired: *"Don't ever use the built
+in schedule tool. ... Use board scheduling"*, then *"if there's legitimate uses for timers for short term
+use that's fine. Not for robust scheduled jobs"*.
+
+- **Put any job that must keep running on a board task with `set_task_schedule`.** Session timers
+  (`CronCreate`) expire, end with the session and do not show on the board.
+- **Use a session timer only for short-term use inside the current session**, such as one recheck later the
+  same day. If the check must still happen after a restart, use a `once` board schedule.
+- **When you move a job to the board, delete its session timer in the same turn**, so it does not run twice.
+
 ## Decision Framework
 
 **Reversible — decide yourself, log to `docs/product/decisions.md`:** file structure, naming, code organization, implementation approach, dependencies, test strategy, error handling, and schema or API-contract changes on non-public APIs.

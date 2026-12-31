@@ -63,7 +63,8 @@ in schedule tool. ... Use board scheduling"*, then *"if there's legitimate uses 
 use that's fine. Not for robust scheduled jobs"*.
 
 - **Put any job that must keep running on a board task with `set_task_schedule`.** Session timers
-  (`CronCreate`) expire, end with the session and do not show on the board.
+  (`CronCreate`, `/loop`, `ScheduleWakeup`) end with the session and do not show on the board. Recurring
+  ones also expire.
 - **Use a session timer only for short-term use inside the current session**, such as one recheck later the
   same day. If the check must still happen after a restart, use a `once` board schedule.
 - **When you move a job to the board, delete its session timer in the same turn**, so it does not run twice.

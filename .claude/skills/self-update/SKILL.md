@@ -91,7 +91,7 @@ bash .claude/skills/respawn-sessions/self-respawn.sh <team-lead-claude-pid>
 ## Cadence & wiring
 
 - Reliable trigger is **Step 0 of `/weekly-plan`** (human present, week start, fleet usually idle) — this is deliberately NOT a fully-autonomous cron, because Step 4 respawns the fleet and wants a human around for mid-task peers.
-- If Bryan wants the binary kept fresh mid-week too, a **version-check-only** loop is safe to schedule (Steps 1 + report, skip the fleet respawn): `/loop 3d run self-update version-check only`. Keep the disruptive propagation on the weekly, human-present run.
+- If Bryan wants the binary kept fresh mid-week too, a **version-check-only** run is safe to schedule (Steps 1 + report, skip the fleet respawn): a board task with an `every` or `calendar` rule set through `set_task_schedule`, never `/loop`. Keep the disruptive propagation on the weekly, human-present run.
 
 ## What to avoid
 

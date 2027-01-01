@@ -14,6 +14,9 @@ The method lives in the skills. This rule is only what must fire before you woul
   - Compare with what happened elsewhere.
   - If the result is surprising, find the cause before you send it. Restating the method is not a cause.
 - **Before an interactive tool goes to Bryan for review, write a sanity check of its results and link it in the review item.** Bryan, 2026-12-29: *"On every tool you've asked me to review, please run a sanity check to see if the results make sense before presenting to me. Make this part of the process"*. Cover every place or case the tool offers, at the lowest, default and highest setting of each control. Put what goes in beside what comes out, and compare each gain with the most possible. Fix each odd result, or show its cause where a reader would ask. A changed model needs a new check.
+  - **First run automatic flags.** A script lists each cost or effect range of five times or more, round count with no source, range wider than its sources, figure that is our own guess, and pair of items with the same totals.
+  - **Then give a fresh agent only the page's text.** For every number it asks whether an expert in the field would expect it, too low as well as too high. Fix or answer each doubt it rates high.
+  - **Why both:** on 14 questions Bryan had raised about one page (2026-12-31), the flags found 10, the fresh reader 8 and the usual data review about 2. The flags were written after his questions, so 10 is not a fair test. The reader rarely asked why a number was too low.
 - **A quick exploratory question:** `eda`. **A page, chart or report built on numbers:** `data-page`.
 - **Every figure says whether it is measured or estimated.** Bryan, 2026-12-08: *"For quantities that are measured, we should say so. And for quantities that are estimated or modeled we should say so clearly."*
   - **Measured:** a counted or observed figure, and arithmetic on measured inputs (a rate, a median, a share).
